@@ -1,5 +1,6 @@
 //! Incremental dependency graph for Django's temporary migration registry.
 //! Based on the dependency analysis in django-fastmig (see NOTICE).
+mod profile;
 mod timings;
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -132,6 +133,10 @@ impl Planner {
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(timings::rank, module)?)?;
+    module.add_class::<profile::Recorder>()?;
+    module.add_function(wrap_pyfunction!(profile::summarize, module)?)?;
+    module.add_function(wrap_pyfunction!(profile::render, module)?)?;
+    module.add_function(wrap_pyfunction!(profile::compare, module)?)?;
     module.add_class::<Planner>()
 }
 
