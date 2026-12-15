@@ -48,8 +48,9 @@ No service, extra CI machine or persistent test database is required.
 One native distribution contains the Rust engine and Python integrations.
 Extras select dependencies. Importing DjangoCord changes no test runner,
 settings or migration methods. Use CPython 3.10+ with a compatible Django
-5.2, 6.0 or 6.1 release. Wheels cover Linux and macOS on x86-64 and ARM64,
-and Windows x86-64. A source build requires Rust. Keep your project's
+5.2, 6.0 or 6.1 release. Releases include Linux x86-64 and ARM64 wheels and a Windows x86-64 wheel.
+macOS wheels can follow separately. Version 0.0.3 includes both Intel and
+Apple Silicon wheels. A source build requires Rust. Keep your project's
 database driver installed.
 
 ## Cut repeated test setup
@@ -128,16 +129,18 @@ python -m pytest -p djangocord.pytest --cord-report=.djangocord/pytest.json
 
 ## Where it helps
 
-Local, controlled examples on Django 5.2.20 show how much the workload matters.
+The [Linux CI benchmark](https://github.com/jmitchel3/djangocord/actions/runs/49630076861/job/152848668571)
+used the released x86-64 wheel with Django 5.2.20 on Ubuntu 24.04.
 These are medians for individual operations. The fixture example requires
 moving reusable rows to class setup.
 
 | Workload | Baseline | DjangoCord |
 | --- | ---: | ---: |
-| Fresh SQLite migration, 80 related tables and one parent | 632 ms | 44 ms |
-| Same migration on PostgreSQL 17 | 1.192 s | 528 ms |
-| 100 SQLite tests, 32 repeated inserts each | 161 ms | 55 ms |
-| SQLite rollback and restore of Django's bundled apps | 139 ms | 152 ms |
+| Fresh SQLite migration, 80 related tables and one parent | 810 ms | 39 ms |
+| Same migration on PostgreSQL 17 | 977 ms | 197 ms |
+| 100 SQLite tests, 32 repeated inserts each | 220 ms | 83 ms |
+| Uneven two-worker suite with warm timing history | 1.933 s | 1.435 s |
+| SQLite rollback and restore of Django's bundled apps | 173 ms | 175 ms |
 
 The largest wins come from repeated rendering or setup. Data migrations,
 slow individual queries and already balanced suites can see little benefit

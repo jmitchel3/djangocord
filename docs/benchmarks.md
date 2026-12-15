@@ -1,6 +1,31 @@
 # Benchmark DjangoCord
 
-These are local measurements from one Apple Silicon Mac, CPython 3.14.0,
+## Linux CI results for 0.0.3
+
+The [release benchmark](https://github.com/jmitchel3/djangocord/actions/runs/49630076861/job/152848668571)
+used the Linux x86-64 release wheel, a standard GitHub-hosted Ubuntu 24.04
+runner, CPython 3.12 and Django 5.2.20. Each timed comparison alternated
+execution order. The medians below cover six rounds for fresh migrations,
+fixtures and scheduling and four rounds for rollback and restoration.
+
+| Workload | Django | DjangoCord |
+| --- | ---: | ---: |
+| Fresh PostgreSQL migration, parent and 80 children | 0.977 s | 0.197 s |
+| Fresh SQLite migration, parent and 80 children | 0.810 s | 0.039 s |
+| PostgreSQL rollback and restoration, 40 related models | 0.101 s | 0.053 s |
+| PostgreSQL indexes, constraints, foreign keys and a callback | 0.210 s | 0.164 s |
+| SQLite rollback of Django's bundled apps and restoration | 0.173 s | 0.175 s |
+| SQLite, 100 tests using explicit class setup | 0.220 s | 0.083 s |
+| Uneven two-worker SQLite suite, warm scheduling history | 1.933 s | 1.435 s |
+
+The first run to collect scheduling history took 2.048 s. The fixture
+change reduced writes from 3,300 to 132. The fresh migration case exercises
+a favorable dependency graph. These timings cover individual workloads and
+cannot be summed or multiplied to predict a full CI job's speedup.
+
+## Local reproduction
+
+The local measurements below come from one Apple Silicon Mac, CPython 3.14.0,
 Django 5.2.20, SQLite in memory and a disposable PostgreSQL 17.12 service
 in Docker. They describe specific workloads. Host load and database latency
 varied during the runs. Use the scripts on your own runners before projecting
