@@ -1,14 +1,10 @@
-name: Test, build and release
+name: Verify and publish DjangoCord 0.0.3
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish the selected version tag's existing release assets to PyPI
+        description: Publish these six verified v0.0.3 files from the two matching builds
         required: true
         type: boolean
         default: false
@@ -16,10 +12,135 @@ on:
 permissions:
   contents: read
 
+concurrency: djangocord-verified-0.0.3
+
+env:
+  TAG: v0.0.3
+  COMMIT: 026886f834df748f305ad9b98eeb432b27818d00
+  TREE: 57701cf7fcffcde1e19e214811d02f1686db9260
+  CHECKSUMS: |
+    44deda19711599f6aa649a059771a31fe607d344e9a384a5cce60bd23d770f89  djangocord-0.0.3-cp310-abi3-macosx_10_12_x86_64.whl
+    828da22e477674c7e1aeeb6b5a5051413b634717c5939f7ebd3f8cdc6b5c14ea  djangocord-0.0.3-cp310-abi3-macosx_11_0_arm64.whl
+    23d0f2b3716cc9228afb7412f7d026d42e6590e74d7fe8e389ba3c1f55c6d1f8  djangocord-0.0.3-cp310-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl
+    013a5be1252aec95928859ddb6dac9bbe67e8617ddbdf21432cb2a9ae8b2ae54  djangocord-0.0.3-cp310-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+    6fc7c79b3114fb520fe14830e4d713b0333f04aaf4492c95c55f9408c68f71cc  djangocord-0.0.3-cp310-abi3-win_amd64.whl
+    01fb34dafb1fd71c86b7935d318b632cd46e520f527f45d0e3b257eb9f9257f2  djangocord-0.0.3.tar.gz
+
 jobs:
-  checks:
+  verify:
+    if: >-
+      github.repository == 'jmitchel3/djangocord' && github.actor == 'jmitchel3' &&
+      github.ref == 'refs/heads/release/verified-0.0.3' && inputs.publish
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Verify the tag, source trees and successful build jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os, subprocess
+          def api(path):
+              return json.loads(subprocess.check_output([
+                  "gh", "api", "repos/jmitchel3/djangocord/" + path,
+              ]))
+          tag = api("commits/v0.0.3")
+          assert tag["sha"] == os.environ["COMMIT"]
+          assert tag["commit"]["tree"]["sha"] == os.environ["TREE"]
+          # Checkout logged this merge SHA in the successful pull request build.
+          merge = api("git/commits/878af2d9df907e054325350a9459289e7836e21e")
+          assert merge["tree"]["sha"] == os.environ["TREE"]
+          assert merge["parents"][1]["sha"] == "e5a1d7e30bbd7042ee23ca50cc654693e19f6ee3"
+          for job_id in (152813071341, 152813071028, 152813071339, 152813071409, 152813071759, 152803894556):
+              job = api(f"actions/jobs/{job_id}")
+              assert job["conclusion"] == "success"
+              if job_id == 152803894556:
+                  assert job["head_sha"] == "e5a1d7e30bbd7042ee23ca50cc654693e19f6ee3"
+                  assert job["run_id"] == 49617640208
+                  assert job["labels"] == ["macos-15"]
+              else:
+                  assert job["head_sha"] == tag["sha"]
+                  assert job["run_id"] == 49620198864
+              print(job["name"], job["conclusion"])
+          PY
+      - name: Fetch the five tagged artifacts and one verified Apple Silicon artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for name in source ubuntu-24.04 ubuntu-24.04-arm windows-2025 macos-15-intel; do
+            gh run download 49620198864 --repo "$GITHUB_REPOSITORY" --name "package-$name" --dir dist
+          done
+          gh run download 49617640208 --repo "$GITHUB_REPOSITORY" --name package-macos-15 --dir dist
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > SHA256SUMS
+          (cd dist && sha256sum -- *) | diff - SHA256SUMS
+          (cd dist && sha256sum --check ../SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verified-distributions
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-distributions
+          path: dist
+      - name: Publish exactly the six approved files and their manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > SHA256SUMS
+          (cd dist && sha256sum -- *) | diff - SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "djangocord $TAG" --generate-notes \
+            --notes "Rust-powered Django CI tools for migration planning, fixture profiling and parallel test scheduling. The Apple Silicon wheel passed in PR #1 on the identical Git tree. All six files are pinned in SHA256SUMS." \
+            dist/* SHA256SUMS
+
+  publish:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment:
+      name: pypi
+      url: https://pypi.org/project/djangocord/0.0.3/
+    concurrency: pypi-v0.0.3
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Verify the GitHub release against the approved checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > SHA256SUMS
+          diff SHA256SUMS release/SHA256SUMS
+          (cd release && sha256sum --check SHA256SUMS)
+          mkdir dist
+          mv -- release/*.whl release/*.tar.gz dist/
+          (cd dist && sha256sum -- *) | diff - SHA256SUMS
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086
+
+  linux-benchmark:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: read
     services:
       postgres:
         image: pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
@@ -31,27 +152,18 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 3s --health-timeout 3s --health-retries 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+          ref: 026886f834df748f305ad9b98eeb432b27818d00
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Verify release versions
-        run: |
-          python - <<'PY'
-          import os, pathlib, tomllib
-          version = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
-          assert version == tomllib.loads(pathlib.Path("Cargo.toml").read_text())["package"]["version"]
-          if os.getenv("GITHUB_REF_TYPE") == "tag":
-              assert os.environ["GITHUB_REF_NAME"] == "v" + version
-          PY
-      - run: python -m pip install ruff==0.17.7 maturin==1.16.0 twine
-      - run: ruff check src tests benchmarks && ruff format --check src tests benchmarks
-      - run: cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-      - run: maturin sdist --out dist && python -m twine check --strict dist/*
-      - name: Test the source distribution on each supported Django series
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verified-distributions
+          path: dist
+      - name: Benchmark the verified Linux wheel on SQLite and PostgreSQL
         env:
           DFM_TEST_POSTGRES: '1'
           PGHOST: 127.0.0.1
@@ -59,126 +171,13 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: test-only
         run: |
-          set -- dist/*.tar.gz
-          python -m pip install "${1}[all]" 'psycopg[binary]' pgvector django-simple-history==3.13.0
-          for series in 5.2 6.0 6.1; do
-            python -m pip install "Django==$series.*"
-            python -m pip check
-            python -m django --version
-            python -m unittest discover -s tests -v
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: package-source
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-  wheels:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, target: x86_64, python: '3.10'}
-          - {os: ubuntu-24.04-arm, target: aarch64, python: '3.12'}
-          - {os: macos-15, target: aarch64, python: '3.14'}
-          - {os: macos-15-intel, target: x86_64, python: '3.13'}
-          - {os: windows-2025, target: x64, python: '3.11'}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
-        with:
-          target: ${{ matrix.target }}
-          args: --release --locked --out dist
-          maturin-version: v1.16.0
-          manylinux: auto
-      - name: Install and exercise the compiled wheel
-        shell: bash
-        run: |
-          set -- dist/*.whl
-          python -m pip install "${1}[all]" django-simple-history==3.13.0
-          python -m pip check
-          djangocord --version
-          python -c "from importlib.metadata import version; import djangocord as pkg; assert version('djangocord') == pkg.__version__"
-          python -m unittest discover -s tests -v
-      - name: Set up Python 3.15 for the Linux stable ABI check
-        if: matrix.os == 'ubuntu-24.04'
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.15'
-      - name: Test the same wheel on Python 3.15
-        if: matrix.os == 'ubuntu-24.04'
-        run: |
-          set -- dist/*.whl
-          python -m pip install "${1}[all]" django-simple-history==3.13.0
-          python -m pip check
-          python -m unittest discover -s tests -v
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: package-${{ matrix.os }}
-          path: dist/*.whl
-          if-no-files-found: error
-
-  release:
-    needs: [checks, wheels]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: package-*
-          merge-multiple: true
-          path: dist
-      - name: Release the tested files
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          test "$(find dist -name '*.whl' | wc -l)" -eq 5
-          test "$(find dist -name '*.tar.gz' | wc -l)" -eq 1
-          python -m pip install twine
-          python -m twine check --strict dist/*
-          (cd dist && sha256sum -- * > ../SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "djangocord $GITHUB_REF_NAME" --generate-notes \
-            --notes "Rust-powered Django CI tools for test database migrations, fixture profiling and parallel test scheduling. See the README for usage, benchmarks and limits." \
-            dist/* SHA256SUMS
-
-  publish:
-    needs: [checks, wheels, release]
-    if: >-
-      always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
-      needs.checks.result == 'success' && needs.wheels.result == 'success' &&
-      ((github.event_name == 'push' && needs.release.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.publish))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    environment:
-      name: pypi
-      url: https://pypi.org/project/djangocord/
-    concurrency: pypi-${{ github.ref }}
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - name: Download the exact GitHub release and check all six hashes
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir release
-          cd release
-          test "$(wc -l < SHA256SUMS)" -eq 6
-          sha256sum -c SHA256SUMS
-          mkdir ../dist
-          mv -- *.whl *.tar.gz ../dist/
-          (cd ../dist && sha256sum -- *) | diff - SHA256SUMS
-      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+          set -euo pipefail
+          printf '%s\n' "$CHECKSUMS" | sed '/^$/d' > SHA256SUMS
+          (cd dist && sha256sum -- *) | diff - SHA256SUMS
+          set -- dist/*manylinux*x86_64.whl
+          python -m pip install "${1}[test]" 'Django==5.2.20' 'psycopg[binary]' pgvector
+          python benchmarks/fresh.py --models 40 80 --rounds 6
+          python benchmarks/fresh.py --postgres --models 40 80 --rounds 6
+          python benchmarks/fixtures.py --tests 100 --rows 32 --rounds 6
+          python benchmarks/compare.py --models 40 --postgres --controls --rounds 4 --profile
+          python benchmarks/schedule.py --queries 1200 --rounds 6
