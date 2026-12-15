@@ -1,5 +1,7 @@
 """Isolated Django states for operations with a known set of dependencies."""
 
+import sys
+
 from django.apps import apps
 from django.conf import settings
 from django.db import migrations, models
@@ -71,6 +73,52 @@ def _has_unmigrated_models(state):
     return False
 
 
+def _observable_preparations():
+    if not class_prepared.has_listeners():
+        return False
+    # django-simple-history 3.13.0 attaches a receiver per tracked live model.
+    # Non-inheriting records return immediately for every other class. A
+    # ModelState.render() always constructs a new class, never this live one.
+    # Don't import an optional app, disconnect signals or assume future APIs.
+    module = sys.modules.get("simple_history.models")
+    version = getattr(sys.modules.get("simple_history"), "__version__", None)
+    records = getattr(module, "HistoricalRecords", None)
+    if version != "3.13.0" or records is None:
+        return True
+    receivers, asynchronous = class_prepared._live_receivers(None)
+    if asynchronous or not receivers:
+        return True
+    for receiver in receivers:
+        instance = getattr(receiver, "__self__", None)
+        if (
+            type(instance) is not records
+            or getattr(receiver, "__func__", None) is not records.finalize
+            or getattr(instance, "inherit", None) is not False
+            or getattr(getattr(getattr(instance, "cls", None), "_meta", None), "apps", None)
+            is not apps
+        ):
+            return True
+    return False
+
+
+def registry_fallback(state):
+    """What would be lost by rendering this state from model definitions?"""
+    if _observable_preparations():
+        return "class_prepared"
+    if "apps" not in vars(state):
+        return None
+    if state.apps._pending_operations:
+        # A later migration may resolve a lazy reference. StateApps validates
+        # all references on construction, unlike Django's running registry.
+        return "pending_relation"
+    # Deleting the final model leaves its AppConfig in Django's registry.
+    # An auto-created through model can still be registered under that label.
+    labels = state.apps.app_configs.keys() - state.real_apps
+    if labels.difference(label for label, _ in state.models):
+        return "empty_app"
+    return None
+
+
 def private_registry_allowed(connection, state):
     if connection.vendor == "postgresql":
         from django.db.backends.postgresql.schema import DatabaseSchemaEditor
@@ -81,10 +129,9 @@ def private_registry_allowed(connection, state):
     return (
         connection.SchemaEditorClass is DatabaseSchemaEditor
         and not settings.DATABASE_ROUTERS
-        and not class_prepared.has_listeners()
         and type(state) is ProjectState
+        and registry_fallback(state) is None
         and not _has_unmigrated_models(state)
-        and ("apps" not in vars(state) or not state.apps._pending_operations)
     )
 
 
@@ -168,29 +215,42 @@ def _requirements(migration):
     return tables, created, dependencies
 
 
-def schema_state(connection, migration, state, planner):
+def _schema_selection(state, required, graph):
+    tables, created, dependencies = required
+    if created.intersection(state.models):
+        return None
+    roots = (tables | dependencies) - created
+    selected = graph.dependencies(list(roots))
+    if selected is None or len(selected) >= len(state.models):
+        return None
+    if not all(key in state.models and plain_model(state.models[key]) for key in selected):
+        return None
+    return selected
+
+
+def can_defer_schema(migration, state, graph):
+    """Predict if unapply can use a smaller registry, without rendering it."""
+    required = _requirements(migration)
+    return bool(required and required[0]) and _schema_selection(state, required, graph) is not None
+
+
+def schema_state(connection, migration, state, planner, *, allow_lazy=False):
     """Keep partial registries private to one call of Django's apply/unapply."""
     if (
         connection.vendor != "postgresql"
         or not private_registry_allowed(connection, state)
-        or "apps" not in vars(state)
+        or (not allow_lazy and "apps" not in vars(state))
         or not migration.operations
     ):
         return None
     required = _requirements(migration)
     if required is None:
         return None
-    tables, created, dependencies = required
-    if created.intersection(state.models):
-        return None
-    roots = (tables | dependencies) - created
     graph = planner([(key, edges(model)) for key, model in state.models.items()])
-    selected = graph.dependencies(list(roots))
-    if selected is None or len(selected) >= len(state.models):
+    selected = _schema_selection(state, required, graph)
+    if selected is None:
         return None
-    if not all(plain_model(state.models[key]) for key in selected):
-        return None
-    return projection(state, selected), tables
+    return projection(state, selected), required[0]
 
 
 def restore_state(state, local, tables):

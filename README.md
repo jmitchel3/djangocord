@@ -1,34 +1,149 @@
 # DjangoCord
 
-Rust-powered tools for measuring Django tests and accelerating historical migration tests.
-This early release supports CPython 3.10+ and ships a native extension. Source builds require Rust.
+DjangoCord speeds up Django CI by doing less repeated work. Its Rust extension
+plans historical model reloads, measures SQL during test setup and uses past
+timings to balance parallel workers. Django still runs your migrations and
+tests. You can adopt each feature separately.
 
-## Find expensive test classes
+[PyPI](https://pypi.org/project/djangocord/) · [CI guide](https://github.com/jmitchel3/djangocord/blob/main/docs/tests.md) · [Migrations](https://github.com/jmitchel3/djangocord/blob/main/docs/migrations.md) · [Benchmarks](https://github.com/jmitchel3/djangocord/blob/main/docs/benchmarks.md)
 
-Install with `python -m pip install 'djangocord[test]'`. On Python 3.12+ with Django 5.2, capture the test durations and rank classes by their total reported time.
+## Run your suite
+
+From the directory containing `manage.py`, keep your existing worker count.
+This example uses two workers.
 
 ```sh
-python manage.py test --durations=0 > tests.log 2>&1
-djangocord timings tests.log
+python -m pip install 'djangocord[test]'
+djangocord test --parallel=2 --noinput
 ```
 
-The output shows cumulative seconds, number of reported methods and class name. Parallel test times overlap. The figures describe the recorded work and exclude class setup. Shortened logs include only reported tests. The standalone log reader also works with a plain `pip install djangocord`.
+The first complete, successful parallel run saves class timings to
+`.djangocord/django-history.json`. Restore that JSON file on the next CI run.
+DjangoCord moves expensive classes earlier when the estimated finish time
+improves. It keeps test classes intact, honors Django's test-type groups and
+leaves `--shuffle` and `--reverse` in control. A missing history starts a new
+one. Old entries never select or exclude tests.
 
-## Accelerate migration tests
+```sh
+djangocord test --manage backend/manage.py billing.tests --parallel=2
+djangocord test --parallel=2 --no-cord-history --cord-report=.djangocord/before.json
+djangocord report .djangocord/before.json --limit 10
+```
 
-Install with `python -m pip install 'djangocord[migrate]'` for Django 5.2. In a disposable PostgreSQL or SQLite test database, wrap rollback and restore in the same block. Replace the example labels with your test migrations.
+The CLI wraps your configured `DiscoverRunner` subclass and expects Django's
+standard parallel suite. You can also run `python manage.py test
+--testrunner=djangocord.test.FastRunner` for a project using the default runner.
+No service, extra CI machine or persistent test database is required.
+
+## Choose what to install
+
+| Install | Use it for |
+| --- | --- |
+| `djangocord` | Rank a test duration log with `djangocord timings tests.log`, read reports and compare runs. No Django dependency. |
+| `djangocord[migrate]` | Accelerate eligible migration tests and fresh test databases. Includes the planner from django-fast-migrate. |
+| `djangocord[test]` | Run Django tests with timing history, optional SQL profiling, explicit shared fixtures and optional migration acceleration. |
+| `djangocord[pytest]` | Profile pytest-django fixtures and schedule pytest-xdist groups. |
+| `djangocord[all]` | Install all integrations. |
+
+One native distribution contains the Rust engine and Python integrations.
+Extras select dependencies. Importing DjangoCord changes no test runner,
+settings or migration methods. Use CPython 3.10+ with a compatible Django
+5.2, 6.0 or 6.1 release. Wheels cover Linux and macOS on x86-64 and ARM64,
+and Windows x86-64. A source build requires Rust. Keep your project's
+database driver installed.
+
+## Cut repeated test setup
+
+`--cord-report` separates Django discovery, database setup, system checks,
+test execution and teardown. It highlights repeated writes in Django `TestCase.setUp` and
+function-scoped pytest fixtures. Review what can move to `setUpTestData`.
+For factories, `FastTestCase` supplies a small wrapper around Django's
+class-level setup and per-test copies.
 
 ```python
-from django.db import connection
-from django.db.migrations.executor import MigrationExecutor
+from djangocord.test import FastTestCase
+from .models import Author, Book
+
+
+class BookTests(FastTestCase):
+    shared_data = {
+        "author": lambda cls: Author.objects.create(name="Jess"),
+        "book": lambda cls: Book.objects.create(author=cls.author, title="Rivers"),
+    }
+
+    def test_author(self):
+        self.assertEqual(self.book.author, self.author)
+```
+
+Keep per-test side effects, clients and mocks in `setUp`. Matching SQL
+patterns can have different inputs. DjangoCord never moves a fixture for you.
+Repeat the same command after the change and check coverage.
+
+```sh
+djangocord test --parallel=2 --no-cord-history --cord-report=.djangocord/after.json
+djangocord compare .djangocord/before.json .djangocord/after.json
+```
+
+Comparison requires successful, complete, nonempty runs with matching test IDs,
+skips and expected failures. Inspect the assertions too. Confirm wall time
+with profiling off. Reports contain test IDs including pytest parameter IDs.
+Keep them private. They exclude raw SQL and bound parameters.
+
+## Accelerate migrations
+
+For disposable test databases only, add `--cord-migrate` to `djangocord test`.
+This opts into rollback planning and fresh migration acceleration on SQLite
+and PostgreSQL. Django still executes the SQL, transactions and data callbacks.
+Unsupported operations use Django's normal state handling. Combine this flag
+with `--cord-report` to see how many model operations were accelerated
+during database setup. Keep a stock Django run when validating your project.
+
+Already using `django-fast-migrate`? Replace the dependency with
+`djangocord[migrate]` and update the import. Wrap both directions in one scope.
+
+```python
 from djangocord.migrate import accelerated
 
 with accelerated() as stats:
-    MigrationExecutor(connection).migrate([("books", "0001_initial")])
-    MigrationExecutor(connection).migrate([("books", "0002_title")])
-print(stats)
+    run_migration_test()  # Your existing rollback and restoration.
+print(stats.plans, stats.reloads)
 ```
 
-The Rust planner limits historical model rendering. Django runs the actual schema operations and callbacks. Use the experimental migration accelerator only in isolated, serial migration tests and compare results with stock Django. Its context temporarily patches Django internals process-wide. Importing DjangoCord leaves migrations unchanged.
+Use `accelerated(forward=True)` to include fresh migrations. The
+[migration guide](https://github.com/jmitchel3/djangocord/blob/main/docs/migrations.md)
+covers fallbacks, limitations and profiling. Avoid activating two migration
+planners together.
 
-Use `python -m pip install 'djangocord[migrate,test]'` for both features. The migration code derives from [django-fast-migrate v0.0.4](https://github.com/jmitchel3/django-fast-migrate/tree/v0.0.4). See LICENSE and NOTICE.
+## Use pytest
+
+Load the plugin explicitly. Start with the same worker count and grouping
+as your existing xdist job. History-based scheduling supports `loadfile` and
+`loadscope`.
+
+```sh
+python -m pip install 'djangocord[pytest]'
+python -m pytest -p djangocord.pytest -n 2 --dist=loadfile --cord-history=.djangocord/pytest-file.json
+python -m pytest -p djangocord.pytest --cord-report=.djangocord/pytest.json
+```
+
+## Where it helps
+
+Local, controlled examples on Django 5.2.20 show how much the workload matters.
+These are medians for individual operations. The fixture example requires
+moving reusable rows to class setup.
+
+| Workload | Baseline | DjangoCord |
+| --- | ---: | ---: |
+| Fresh SQLite migration, 80 related tables and one parent | 632 ms | 44 ms |
+| Same migration on PostgreSQL 17 | 1.192 s | 528 ms |
+| 100 SQLite tests, 32 repeated inserts each | 161 ms | 55 ms |
+| SQLite rollback and restore of Django's bundled apps | 139 ms | 152 ms |
+
+The largest wins come from repeated rendering or setup. Data migrations,
+slow individual queries and already balanced suites can see little benefit
+or some overhead. See the [reproduction steps and controls](https://github.com/jmitchel3/djangocord/blob/main/docs/benchmarks.md)
+before estimating savings for a whole CI job.
+
+DjangoCord is alpha software. See [changes](https://github.com/jmitchel3/djangocord/blob/main/CHANGELOG.md),
+[license](https://github.com/jmitchel3/djangocord/blob/main/LICENSE) and
+[attribution](https://github.com/jmitchel3/djangocord/blob/main/NOTICE).

@@ -17,7 +17,7 @@ from test_migrations import add, move, pk, shape, trial
 
 import djangocord.migrate as fast
 from djangocord._native import Planner
-from djangocord.migrate._engine import _supported
+from djangocord.migrate._eligibility import _supported
 from djangocord.migrate._planner import PythonPlanner, ScratchState, edges
 
 
@@ -199,6 +199,10 @@ class CompatibilityTests(unittest.TestCase):
                 with fast.accelerated() as stats:
                     move(ex, [("store", "base")])
                 self.assertEqual(stats.fallbacks, int(where == "inside"))
+                self.assertEqual(
+                    stats.fallback_reasons,
+                    {"unsupported_operation": 1} if where == "inside" else {},
+                )
                 self.assertEqual(stats.reloads, int(where != "inside"))
 
     def test_prefix_cannot_hide_unsupported_models(self):
@@ -223,6 +227,7 @@ class CompatibilityTests(unittest.TestCase):
             with fast.accelerated() as stats:
                 move(ex, [("items", "base")])
             self.assertEqual((stats.plans, stats.fallbacks, stats.reloads), (0, 1, 0))
+            self.assertEqual(stats.fallback_reasons, {"unsupported_model": 1})
 
     def test_unapplied_migration_between_two_targets_is_skipped(self):
         with trial() as ex:

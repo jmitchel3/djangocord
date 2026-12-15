@@ -40,6 +40,17 @@ class PythonPlanner:
                     pending.extend(self.incoming.get(model, ()))
         return sorted(seen)
 
+    def revise(self, key, edges, obsolete):
+        self._replace(key, edges)
+        return sorted(
+            {
+                entry
+                for k in [key, *obsolete]
+                if k in self.targets
+                for entry in self.update(k, self.targets[k])
+            }
+        )
+
     def remove(self, key):
         if key in self.targets:
             self._replace(key, [])

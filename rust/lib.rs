@@ -1,5 +1,8 @@
 //! Incremental dependency graph for Django's temporary migration registry.
 //! Based on the dependency analysis in django-fastmig (see NOTICE).
+mod create;
+mod history;
+mod profile;
 mod timings;
 use pyo3::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -100,6 +103,18 @@ impl Planner {
         self.affected(dirty, delay)
     }
 
+    /// Evict stale classes from a private forward registry. New inbound
+    /// references register directly on the existing target. Removing a
+    /// reference also invalidates the old target's reverse descriptors.
+    fn revise(&mut self, key: Key, edges: Vec<Key>, obsolete: Vec<Key>) -> Vec<Key> {
+        let id = self.intern(key);
+        self.present[id] = true;
+        self.replace(id, edges);
+        let mut dirty = vec![id];
+        dirty.extend(obsolete.iter().filter_map(|key| self.ids.get(key).copied()));
+        self.affected(dirty, false)
+    }
+
     /// Collect the models needed to render a set of tables, following
     /// *outgoing* references. A missing target requires the full Django state.
     fn dependencies(&self, roots: Vec<Key>) -> Option<Vec<Key>> {
@@ -131,7 +146,13 @@ impl Planner {
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(create::create_cost, module)?)?;
     module.add_function(wrap_pyfunction!(timings::rank, module)?)?;
+    module.add_class::<history::History>()?;
+    module.add_class::<profile::Recorder>()?;
+    module.add_function(wrap_pyfunction!(profile::summarize, module)?)?;
+    module.add_function(wrap_pyfunction!(profile::render, module)?)?;
+    module.add_function(wrap_pyfunction!(profile::compare, module)?)?;
     module.add_class::<Planner>()
 }
 
@@ -193,6 +214,31 @@ mod tests {
             vec![key("a"), key("b"), key("c")]
         );
         assert_eq!(graph.update(key("d"), vec![], false), vec![key("d")]);
+    }
+
+    #[test]
+    fn forward_edits_invalidate_only_current_dependents_and_old_reverse_targets() {
+        let mut graph = Planner::new(vec![
+            (key("parent"), vec![]),
+            (key("child"), vec![key("parent")]),
+            (key("other"), vec![key("parent")]),
+        ]);
+        assert_eq!(
+            graph.revise(key("new"), vec![key("child")], vec![]),
+            vec![key("new")]
+        );
+        assert_eq!(
+            graph.revise(key("child"), vec![key("parent")], vec![]),
+            vec![key("child"), key("new")]
+        );
+        assert_eq!(
+            graph.revise(key("child"), vec![], vec![key("parent")]),
+            vec![key("child"), key("new"), key("other"), key("parent")]
+        );
+        assert_eq!(
+            graph.dependencies(vec![key("new")]),
+            Some(vec![key("child"), key("new")])
+        );
     }
 
     #[test]

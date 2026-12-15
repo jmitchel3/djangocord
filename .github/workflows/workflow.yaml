@@ -47,11 +47,11 @@ jobs:
               assert os.environ["GITHUB_REF_NAME"] == "v" + version
           PY
       - run: python -m pip install ruff==0.17.7 maturin==1.16.0 twine
-      - run: ruff check src tests && ruff format --check src tests
+      - run: ruff check src tests benchmarks && ruff format --check src tests benchmarks
       - run: cargo fmt --all -- --check && cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: maturin sdist --out dist && python -m twine check --strict dist/*
-      - name: Install and test the source distribution
+      - name: Test the source distribution on each supported Django series
         env:
           DFM_TEST_POSTGRES: '1'
           PGHOST: 127.0.0.1
@@ -59,8 +59,14 @@ jobs:
           PGUSER: postgres
           PGPASSWORD: test-only
         run: |
-          python -m pip install dist/*.tar.gz 'Django>=5.2,<5.3' 'tblib>=3,<4' 'psycopg[binary]' pgvector
-          python -m unittest discover -s tests -v
+          set -- dist/*.tar.gz
+          python -m pip install "${1}[all]" 'psycopg[binary]' pgvector django-simple-history==3.13.0
+          for series in 5.2 6.0 6.1; do
+            python -m pip install "Django==$series.*"
+            python -m pip check
+            python -m django --version
+            python -m unittest discover -s tests -v
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-source
@@ -96,10 +102,23 @@ jobs:
       - name: Install and exercise the compiled wheel
         shell: bash
         run: |
-          python -m pip install dist/*.whl 'Django>=5.2,<5.3' 'tblib>=3,<4'
+          set -- dist/*.whl
+          python -m pip install "${1}[all]" django-simple-history==3.13.0
           python -m pip check
           djangocord --version
           python -c "from importlib.metadata import version; import djangocord as pkg; assert version('djangocord') == pkg.__version__"
+          python -m unittest discover -s tests -v
+      - name: Set up Python 3.15 for the Linux stable ABI check
+        if: matrix.os == 'ubuntu-24.04'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Test the same wheel on Python 3.15
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -- dist/*.whl
+          python -m pip install "${1}[all]" django-simple-history==3.13.0
+          python -m pip check
           python -m unittest discover -s tests -v
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -131,7 +150,7 @@ jobs:
           (cd dist && sha256sum -- * > ../SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "djangocord $GITHUB_REF_NAME" --generate-notes \
-            --notes "Rust-powered test analysis and opt-in Django 5.2 migration planning. See README for usage and limits." \
+            --notes "Rust-powered Django CI tools for test database migrations, fixture profiling and parallel test scheduling. See the README for usage, benchmarks and limits." \
             dist/* SHA256SUMS
 
   publish:

@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "djangocord"
-version = "0.0.2"
+version = "0.0.3"
 description = "Rust-powered Django test analysis and migration planning"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -15,14 +15,21 @@ dependencies = []
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: Django :: 5.2",
+  "Framework :: Django :: 6.0",
+  "Framework :: Django :: 6.1",
   "Programming Language :: Python :: 3",
   "Programming Language :: Rust",
 ]
 
 [project.optional-dependencies]
-migrate = ["Django>=5.2,<5.3"]
-test = ["Django>=5.2,<6.1", "tblib>=3,<4"]
-all = ["Django>=5.2,<5.3", "tblib>=3,<4"]
+migrate = ["Django>=5.2,<6.2"]
+test = ["Django>=5.2,<6.2", "tblib>=3,<4"]
+pytest = [
+  "Django>=5.2,<6.2", "pytest>=8,<10", "pytest-django>=4.9,<5", "pytest-xdist>=3.8,<4",
+]
+all = [
+  "Django>=5.2,<6.2", "tblib>=3,<4", "pytest>=8,<10", "pytest-django>=4.9,<5", "pytest-xdist>=3.8,<4",
+]
 
 [project.scripts]
 djangocord = "djangocord.cli:main"
@@ -36,6 +43,9 @@ python-source = "src"
 module-name = "djangocord._native"
 features = ["pyo3/extension-module"]
 include = [
+  {path = "benchmarks/**/*.py", format = "sdist"},
+  {path = "docs/**/*.md", format = "sdist"},
+  {path = "CHANGELOG.md", format = "sdist"},
   {path = "tests/**/*.py", format = "sdist"},
 ]
 

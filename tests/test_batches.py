@@ -33,7 +33,7 @@ def fixture(ex, *, connected=True, count=10, siblings=False):
     return ("notes", "two")
 
 
-def check(backend, capture=False):
+def check(backend, capture=False, progress=True):
     with postgres_trial() as ex:
         log, statements, saved, registries, renders = [], [], [], [], []
         first = fixture(ex)
@@ -73,9 +73,10 @@ def check(backend, capture=False):
             with ex.connection.cursor() as cursor:
                 cursor.execute("INSERT INTO notes_folder (id, a) VALUES (42, 7)")
             before = database_shape(ex)
-            ex.progress_callback = lambda event, *args: log.append(
-                (event, args[0].name if args else None)
-            )
+            if progress:
+                ex.progress_callback = lambda event, *args: log.append(
+                    (event, args[0].name if args else None)
+                )
             with (
                 patch.object(ex, "unapply_migration", observe) if capture else nullcontext(),
                 patch.object(ModelState, "render", count),
@@ -207,6 +208,14 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(stats.restore_batches, 1)
 
     def test_listener_installed_mid_batch_stops_projection(self):
+        for when, name in (("apply_start", "two"), ("apply_success", "one")):
+            expected = self.listen_between_steps(None, when, name)
+            self.assertIn("item0", expected)
+            for backend in ("python", "rust"):
+                with self.subTest(when=when, backend=backend):
+                    self.assertEqual(self.listen_between_steps(backend, when, name), expected)
+
+    def listen_between_steps(self, backend, when, name):
         with postgres_trial() as ex:
             latest = fixture(ex, count=3)
             move(ex, [latest])
@@ -217,25 +226,27 @@ class BatchTests(unittest.TestCase):
                 prepared.append(sender._meta.model_name)
 
             def attach(event, *args):
-                if event == "apply_start" and args[0].name == "two":
+                if event == when and args[0].name == name:
                     class_prepared.connect(listen)
 
-            with fast.accelerated() as stats:
+            with fast.accelerated(backend=backend) if backend else nullcontext() as stats:
                 move(ex, [BASE])
                 ex.progress_callback = attach
                 try:
                     restored = move(ex, [latest])
                 finally:
                     class_prepared.disconnect(listen)
-                self.assertIn("item0", prepared)
-                self.assertEqual(stats.schema_restores, 1)
-                self.assertEqual(stats.restore_batches, 0)
+                if stats:
+                    self.assertEqual(stats.schema_restores, 1)
+                    self.assertEqual(stats.eligible["restore_batches"], 1)
+                    self.assertEqual(stats.restore_batches, 0)
                 self.assertEqual(database_shape(ex), before)
                 self.assertEqual(len(list(restored.apps.get_models())), 4)
+                return prepared
 
     def test_mixed_tables_rejoin_before_callbacks_and_on_return(self):
-        for capture in (False, True):
-            expected, _, stock = check(None, capture)
+        for capture, progress in ((False, False), (False, True), (True, True)):
+            expected, _, stock = check(None, capture, progress)
             self.assertEqual(len(expected[1]), 10)
             self.assertEqual(
                 [entry for entry in expected[0] if entry[0] == "read"],
@@ -246,10 +257,14 @@ class BatchTests(unittest.TestCase):
                 ],
             )
             for backend in ("rust", "python"):
-                with self.subTest(backend=backend, capture=capture):
-                    result, stats, renders = check(backend, capture)
+                with self.subTest(backend=backend, capture=capture, progress=progress):
+                    result, stats, renders = check(backend, capture, progress)
                     self.assertEqual(expected, result)
-                    self.assertEqual((stats.snapshots, stats.projected_snapshots), (5, 4))
+                    # The reverse data callback may attach a listener for the
+                    # first two migrations. Progress callbacks can do so earlier.
+                    self.assertEqual(stats.snapshots, 5)
+                    self.assertEqual(stats.ordered_snapshots, 4 if progress else 1)
+                    self.assertEqual(stats.projected_snapshots, 1 if progress else 3)
                     self.assertEqual((stats.schema_reversals, stats.schema_restores), (4, 4))
                     self.assertEqual(stats.restore_batches, 2)
                     if not capture:
