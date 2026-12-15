@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "djangocord"
+version = "0.0.1"
+description = "Rust-powered Django test analysis and migration planning"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{name = "Justin Mitchel"}]
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Framework :: Django :: 5.2",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+]
+
+[project.optional-dependencies]
+migrate = ["Django>=5.2,<5.3"]
+test = ["Django>=5.2,<6.1", "tblib>=3,<4"]
+all = ["Django>=5.2,<5.3", "tblib>=3,<4"]
+
+[project.scripts]
+djangocord = "djangocord.cli:main"
+
+[project.urls]
+Repository = "https://github.com/jmitchel3/djangocord"
+Issues = "https://github.com/jmitchel3/djangocord/issues"
+
+[tool.maturin]
+python-source = "src"
+module-name = "djangocord._native"
+features = ["pyo3/extension-module"]
+include = [
+  {path = "tests/**/*.py", format = "sdist"},
+]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B", "I"]

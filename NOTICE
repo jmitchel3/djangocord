@@ -1,0 +1,11 @@
+DjangoCord incorporates the migration planner from django-fast-migrate v0.0.4
+https://github.com/jmitchel3/django-fast-migrate/tree/v0.0.4
+
+django-fast-migrate
+
+The dependency graph and selective model reloads adapt ideas and code from
+django-fastmig 0.1.1, Copyright (c) 2026, Viktor Johansson.
+https://github.com/viktor2097/django-fastmig/tree/81b631d380214258523a1db94fa25999be044b02
+
+The Rust implementation, isolated planning behavior and tests are maintained
+separately. The full BSD 3-Clause license and upstream notice are in LICENSE.

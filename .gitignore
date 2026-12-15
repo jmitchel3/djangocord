@@ -1,0 +1,13 @@
+.venv/
+target/
+dist/
+*.so
+*.pyd
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.coverage
+.DS_Store
+*.egg-info/
+.djangocord/
