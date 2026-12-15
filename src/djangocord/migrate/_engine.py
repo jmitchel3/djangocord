@@ -39,6 +39,7 @@ from ._schema import (
     schema_state,
 )
 from ._stats import Stats, count_renders, measure
+from ._stream import current_forward, stream_forward
 
 
 class _Scope:
@@ -291,6 +292,11 @@ def _patch(profile):
     def reapply(self, state, plan, full_plan, fake, fake_initial):
         scope = _active.get() or _global
         with measure(scope, "forward"), forward_plan(scope, self, plan, fake, fake_initial):
+            result = stream_forward(
+                scope, self, state, plan, full_plan, fake, fake_initial, forwards, restore
+            )
+            if result is not None:
+                return result
             return reapply_plan(
                 self,
                 state,
@@ -412,6 +418,8 @@ def _patch(profile):
             scope, apply, restore, self, project_state, schema_editor
         ):
             return project_state
+        if not collect_sql and (run := current_forward(self, project_state)) is not None:
+            return run.apply(apply, schema_editor)
         return apply(self, project_state, schema_editor, collect_sql=collect_sql)
 
     _originals[MigrationExecutor, "unapply_migration"] = unapply, reverse

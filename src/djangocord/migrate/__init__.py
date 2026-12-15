@@ -1,4 +1,4 @@
-"""Opt-in rollback planning for Django migration tests."""
+"""Opt-in planning for Django migration tests and fresh test databases."""
 
 from djangocord import __version__ as __version__
 

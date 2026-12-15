@@ -34,6 +34,8 @@ class Stats:
     ordered_snapshots: int = 0
     deferred_snapshots: int = 0
     eligible: dict[str, int] = field(default_factory=dict)
+    forward_operations: int = 0
+    forward_joins: int = 0
     forward_creates: int = 0
     created_models: int = 0
     forward: bool = False

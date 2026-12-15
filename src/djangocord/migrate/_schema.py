@@ -1,5 +1,7 @@
 """Isolated Django states for operations with a known set of dependencies."""
 
+import sys
+
 from django.apps import apps
 from django.conf import settings
 from django.db import migrations, models
@@ -71,9 +73,37 @@ def _has_unmigrated_models(state):
     return False
 
 
+def _observable_preparations():
+    if not class_prepared.has_listeners():
+        return False
+    # django-simple-history 3.13.0 attaches a receiver per tracked live model.
+    # Non-inheriting records return immediately for every other class. A
+    # ModelState.render() always constructs a new class, never this live one.
+    # Don't import an optional app, disconnect signals or assume future APIs.
+    module = sys.modules.get("simple_history.models")
+    version = getattr(sys.modules.get("simple_history"), "__version__", None)
+    records = getattr(module, "HistoricalRecords", None)
+    if version != "3.13.0" or records is None:
+        return True
+    receivers, asynchronous = class_prepared._live_receivers(None)
+    if asynchronous or not receivers:
+        return True
+    for receiver in receivers:
+        instance = getattr(receiver, "__self__", None)
+        if (
+            type(instance) is not records
+            or getattr(receiver, "__func__", None) is not records.finalize
+            or getattr(instance, "inherit", None) is not False
+            or getattr(getattr(getattr(instance, "cls", None), "_meta", None), "apps", None)
+            is not apps
+        ):
+            return True
+    return False
+
+
 def registry_fallback(state):
     """What would be lost by rendering this state from model definitions?"""
-    if class_prepared.has_listeners():
+    if _observable_preparations():
         return "class_prepared"
     if "apps" not in vars(state):
         return None
