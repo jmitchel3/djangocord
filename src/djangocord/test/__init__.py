@@ -1,6 +1,6 @@
 """Django integration for measured test acceleration."""
 
 from .fixtures import FastTestCase
-from .runner import ProfileMixin, ProfileRunner
+from .runner import FastMixin, FastRunner, ProfileMixin, ProfileRunner
 
-__all__ = ["FastTestCase", "ProfileMixin", "ProfileRunner"]
+__all__ = ["FastMixin", "FastRunner", "FastTestCase", "ProfileMixin", "ProfileRunner"]
