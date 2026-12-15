@@ -69,6 +69,32 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(previous["writes"] - improved["writes"], 2)
         self.assertLess(improved["queries"], previous["queries"])
 
+    def test_django_phases_and_older_profiles(self):
+        raw = self.profile("--cord-migrate")
+        data = json.loads(raw)
+        phases = data.pop("phase_ns")
+        self.assertEqual(
+            set(phases),
+            {"runner", "discovery", "database_setup", "checks", "suite", "database_teardown"},
+        )
+        self.assertEqual(phases["suite"], data["elapsed_ns"])
+        self.assertTrue(all(n > 0 for n in phases.values()))
+        self.assertGreaterEqual(
+            phases["runner"], sum(n for key, n in phases.items() if key != "runner")
+        )
+        plan = data.pop("database_migrations")
+        self.assertEqual(plan["backend"], "rust")
+        self.assertEqual(plan["created_models"], 0)
+        self.assertIn("no model operations accelerated", render(raw, 10))
+        old = json.dumps(data)
+        self.assertIn("database setup", compare(raw, raw))
+        self.assertIn("database teardown", render(raw, 10))
+        self.assertNotIn("database setup", compare(old, raw))
+        self.assertNotIn("database setup", render(old, 10))
+        plan.update(forward_creates=1, created_models=17, forward_operations=28, forward_joins=2)
+        data["database_migrations"] = plan
+        self.assertIn("batched models 17 | create batches 1", render(json.dumps(data), 10))
+
     def test_failures_and_incomplete_suites_do_not_compare(self):
         good = self.profile(labels=["profile_app.Plain"])
         bad = self.profile(

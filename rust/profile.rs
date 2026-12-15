@@ -178,10 +178,25 @@ struct Class {
     first: Option<u64>,
 }
 
+/// Snapshot only the counters from the test database creation scope. Suites
+/// can run migrations of their own, which are outside this measurement.
+#[derive(FromPyObject, Serialize, Deserialize)]
+pub struct DatabasePlan {
+    backend: String,
+    forward_creates: u64,
+    created_models: u64,
+    forward_operations: u64,
+    forward_joins: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Report {
     schema: u8,
     elapsed_ns: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    phase_ns: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    database_migrations: Option<DatabasePlan>,
     workers: Vec<u64>,
     totals: Counters,
     classes: Vec<Class>,
@@ -231,6 +246,7 @@ fn aggregate(batches: impl IntoIterator<Item = Batch>) -> Report {
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature=(batches, elapsed_ns, tests, ran, successful, skipped, expected_failures, *, phase_ns=None, database_migrations=None))]
 pub fn summarize(
     batches: Vec<String>,
     elapsed_ns: u64,
@@ -239,6 +255,8 @@ pub fn summarize(
     successful: bool,
     mut skipped: Vec<String>,
     mut expected_failures: Vec<String>,
+    phase_ns: Option<BTreeMap<String, u64>>,
+    database_migrations: Option<DatabasePlan>,
 ) -> PyResult<String> {
     let decoded = batches
         .iter()
@@ -250,6 +268,8 @@ pub fn summarize(
     skipped.sort();
     expected_failures.sort();
     report.elapsed_ns = elapsed_ns;
+    report.phase_ns = phase_ns.unwrap_or_default();
+    report.database_migrations = database_migrations;
     report.tests = tests;
     report.skipped = skipped;
     report.expected_failures = expected_failures;
@@ -271,7 +291,7 @@ pub fn render(input: &str, limit: usize) -> PyResult<String> {
     use std::fmt::Write;
     let r = parse(input)?;
     let mut output = format!(
-        "DjangoCord | {} tests | {} worker(s) | {:.3}s | {} SQL calls ({:.3}s) | {} writes\n",
+        "DjangoCord | tests {} | workers {} | {:.3}s | SQL calls {} ({:.3}s) | writes {}\n",
         r.ran,
         r.workers.len(),
         r.elapsed_ns as f64 / 1e9,
@@ -279,13 +299,49 @@ pub fn render(input: &str, limit: usize) -> PyResult<String> {
         r.totals.database_ns as f64 / 1e9,
         r.totals.writes
     );
+    if let Some(total) = r.phase_ns.get("runner") {
+        write!(output, "Django runner {:.3}s", *total as f64 / 1e9).unwrap();
+        for (key, label) in [
+            ("discovery", "discovery"),
+            ("database_setup", "database setup"),
+            ("checks", "checks"),
+            ("suite", "suite"),
+            ("database_teardown", "database teardown"),
+        ] {
+            if let Some(ns) = r.phase_ns.get(key) {
+                write!(output, " | {label} {:.3}s", *ns as f64 / 1e9).unwrap();
+            }
+        }
+        output.push('\n');
+    }
+    if let Some(plan) = &r.database_migrations {
+        write!(output, "Test database migrations ({}) | ", plan.backend).unwrap();
+        if plan.created_models == 0 && plan.forward_operations == 0 {
+            writeln!(output, "no model operations accelerated").unwrap();
+        } else {
+            writeln!(
+                output,
+                "batched models {} | create batches {} | projected operations {} | registry rebuilds {}",
+                plan.created_models,
+                plan.forward_creates,
+                plan.forward_operations,
+                plan.forward_joins
+            )
+            .unwrap();
+        }
+    }
     let counts = r.classes.iter().filter(|c| c.repeated).count();
     if counts == 0 {
         writeln!(output, "No repeated setup writes detected.").unwrap();
     } else {
         writeln!(
             output,
-            "Review repeated setup writes ({counts} candidates)."
+            "Review repeated setup writes ({counts} {}).",
+            if counts == 1 {
+                "candidate"
+            } else {
+                "candidates"
+            }
         )
         .unwrap();
         writeln!(
@@ -328,7 +384,8 @@ pub fn compare(before: &str, after: &str) -> PyResult<String> {
             "Test identities, skips or expected failures differ",
         ));
     }
-    Ok(format!(
+    use std::fmt::Write;
+    let mut text = format!(
         "{} matching tests | {:.3}s -> {:.3}s | {} -> {} SQL calls | {} -> {} writes",
         a.ran,
         a.elapsed_ns as f64 / 1e9,
@@ -337,7 +394,22 @@ pub fn compare(before: &str, after: &str) -> PyResult<String> {
         b.totals.queries,
         a.totals.writes,
         b.totals.writes
-    ))
+    );
+    for (key, label) in [
+        ("runner", "Django runner"),
+        ("database_setup", "database setup"),
+    ] {
+        if let (Some(before), Some(after)) = (a.phase_ns.get(key), b.phase_ns.get(key)) {
+            write!(
+                text,
+                " | {label} {:.3}s -> {:.3}s",
+                *before as f64 / 1e9,
+                *after as f64 / 1e9
+            )
+            .unwrap();
+        }
+    }
+    Ok(text)
 }
 
 #[cfg(test)]

@@ -54,7 +54,8 @@ database driver installed.
 
 ## Cut repeated test setup
 
-`--cord-report` highlights repeated writes in Django `TestCase.setUp` and
+`--cord-report` separates Django discovery, database setup, system checks,
+test execution and teardown. It highlights repeated writes in Django `TestCase.setUp` and
 function-scoped pytest fixtures. Review what can move to `setUpTestData`.
 For factories, `FastTestCase` supplies a small wrapper around Django's
 class-level setup and per-test copies.
@@ -93,8 +94,9 @@ Keep them private. They exclude raw SQL and bound parameters.
 For disposable test databases only, add `--cord-migrate` to `djangocord test`.
 This opts into rollback planning and fresh migration acceleration on SQLite
 and PostgreSQL. Django still executes the SQL, transactions and data callbacks.
-Unsupported operations use Django's normal state handling. Keep a stock Django
-run when validating your project.
+Unsupported operations use Django's normal state handling. Combine this flag
+with `--cord-report` to see how many model operations were accelerated
+during database setup. Keep a stock Django run when validating your project.
 
 Already using `django-fast-migrate`? Replace the dependency with
 `djangocord[migrate]` and update the import. Wrap both directions in one scope.

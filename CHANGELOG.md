@@ -12,6 +12,8 @@
   parallel test classes and `FastTestCase` for explicitly shared test data.
 - Add an explicit pytest plugin with setup profiling and timing-based
   scheduling for pytest-xdist's loadfile and loadscope modes.
+- Report Django runner phases and migration work during test database setup.
+  Save parallel history after successful teardown.
 - Record SQL and setup costs without persisting raw queries. Add
   `djangocord report` and `djangocord compare` for local analysis.
 - Include [reproducible benchmarks](docs/benchmarks.md) and

@@ -84,6 +84,31 @@ cache. History contains class or group names, elapsed times, age and counts.
 Cache only the history file. Database snapshots, profiles and secrets do
 not belong in this cache.
 
+## Separate database setup from test execution
+
+Run the same test selection twice on equivalent disposable databases.
+
+```sh
+djangocord test --no-cord-history --parallel=2 --cord-report=.djangocord/plain.json
+djangocord test --no-cord-history --parallel=2 --cord-migrate --cord-report=.djangocord/migrated.json
+djangocord compare .djangocord/plain.json .djangocord/migrated.json
+```
+
+The Django report times discovery, database setup, system checks, suite
+execution and database teardown. The runner total also includes environment
+setup and other work between phases. If a run ends with a teardown exception,
+the previous report and timing history stay untouched. Use a fresh filename
+or check the exit code before reading a report.
+
+With `--cord-migrate`, the report also shows the backend and counts of models
+created in batches, projected operations and full registry rebuilds during
+database setup. Zero accelerated operations can mean your settings skip
+migrations, the schema is already current, or none of the operations qualify.
+A high setup time in that case can come from building tables directly,
+cloning databases or loading data. Investigate those costs before tuning
+the migration planner. Migrations run by test methods are outside these
+setup counts.
+
 ## Find repeated setup
 
 ```sh
@@ -160,8 +185,10 @@ when comparing reports.
 
 ## What the numbers include
 
-- Django elapsed time covers suite execution and worker startup, excluding
-  discovery, database creation and teardown. pytest elapsed time covers the
+- Django's `elapsed_ns` covers suite execution and worker startup. The
+  separate `phase_ns` entries include `runner`, `discovery`, `database_setup`,
+  `checks`, `suite` and `database_teardown` when Django invokes these hooks.
+  pytest elapsed time covers the
   session from session start until session finish, including collection.
   Compare like with like. Measure the whole command for CI decisions.
 - SQL totals include cursor calls observed on Django connections in the

@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import perf_counter_ns
@@ -92,6 +93,14 @@ class _ParallelSuite(ParallelTestSuite):
             self.batches.append(batch)
 
 
+@dataclass
+class _Run:
+    phase_ns: dict[str, int] = field(default_factory=dict)
+    database_migrations: object = None
+    timing_sample: tuple | None = None
+    profile_args: dict | None = None
+
+
 class FastMixin:
     """Use with an existing DiscoverRunner that uses Django's standard parallel suite."""
 
@@ -128,6 +137,7 @@ class FastMixin:
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self._cord_run = None
         self.cord_report = cord_report
         self.cord_migrate = cord_migrate
         self.cord_history = None if no_cord_history else cord_history or self.default_history
@@ -138,9 +148,52 @@ class FastMixin:
         ):
             raise ValueError("Use different files for --cord-history and --cord-report")
 
-    def setup_databases(self, **kwargs):
-        with _migrations(self.cord_migrate):
-            return super().setup_databases(**kwargs)
+    @property
+    def _cord_profile_enabled(self):
+        return self.profile_by_default or bool(self.cord_report)
+
+    def run_tests(self, *args, **kwargs):
+        # Wait for Django's final result, including database teardown, before
+        # committing timings. A teardown exception must leave old files alone.
+        run = self._cord_run = _Run()
+        start = perf_counter_ns()
+        try:
+            failures = super().run_tests(*args, **kwargs)
+        finally:
+            self._cord_run = None
+        run.phase_ns["runner"] = perf_counter_ns() - start
+        self._cord_publish(run, successful=not failures)
+        return failures
+
+    @contextmanager
+    def _cord_measure(self, name):
+        run = self._cord_run
+        if run is None or not self._cord_profile_enabled:
+            yield
+            return
+        start = perf_counter_ns()
+        try:
+            yield
+        finally:
+            run.phase_ns[name] = run.phase_ns.get(name, 0) + perf_counter_ns() - start
+
+    def build_suite(self, *args, **kwargs):
+        with self._cord_measure("discovery"):
+            return super().build_suite(*args, **kwargs)
+
+    def setup_databases(self, *args, **kwargs):
+        with self._cord_measure("database_setup"), _migrations(self.cord_migrate) as stats:
+            if self._cord_run is not None:
+                self._cord_run.database_migrations = stats
+            return super().setup_databases(*args, **kwargs)
+
+    def run_checks(self, *args, **kwargs):
+        with self._cord_measure("checks"):
+            return super().run_checks(*args, **kwargs)
+
+    def teardown_databases(self, *args, **kwargs):
+        with self._cord_measure("database_teardown"):
+            return super().teardown_databases(*args, **kwargs)
 
     def _schedule(self, suite):
         history = load_history(self.cord_history, "django")
@@ -167,7 +220,8 @@ class FastMixin:
         return history
 
     def run_suite(self, suite, **kwargs):
-        profile = self.profile_by_default or bool(self.cord_report)
+        run = self._cord_run or _Run()
+        profile = self._cord_profile_enabled
         tests = [test.id() for test in iter_test_cases(suite)] if profile else []
         if isinstance(suite, _ParallelSuite):
             history = self._schedule(suite)
@@ -181,7 +235,7 @@ class FastMixin:
                 and len(suite.times) == len(suite.subsuites)
                 and sum(n for _, n, _ in suite.times) == result.testsRun
             ):
-                save_history(self.cord_history, history, suite.times)
+                run.timing_sample = (history, suite.times)
         else:
             with (
                 _migrations(self.cord_migrate),
@@ -192,20 +246,36 @@ class FastMixin:
                 elapsed = perf_counter_ns() - start
             batches = [recorder.snapshot()] if profile else []
         if profile:
+            if self._cord_run is not None:
+                run.phase_ns["suite"] = elapsed
+            run.profile_args = {
+                "batches": batches,
+                "elapsed_ns": elapsed,
+                "tests": tests,
+                "ran": result.testsRun,
+                "successful": result.wasSuccessful(),
+                "skipped": [test.id() for test, _ in result.skipped],
+                "expected_failures": [test.id() for test, _ in result.expectedFailures],
+            }
+        if self._cord_run is None:
+            # Standalone callers may invoke run_suite() without run_tests().
+            self._cord_publish(run, successful=result.wasSuccessful())
+        return result
+
+    def _cord_publish(self, run, *, successful):
+        if run.profile_args is not None:
+            run.profile_args["successful"] &= successful
             report = summarize(
-                batches,
-                elapsed,
-                tests,
-                result.testsRun,
-                result.wasSuccessful(),
-                [test.id() for test, _ in result.skipped],
-                [test.id() for test, _ in result.expectedFailures],
+                **run.profile_args,
+                phase_ns=run.phase_ns,
+                database_migrations=run.database_migrations,
             )
             if self.cord_report:
                 write_report(self.cord_report, report)
             if self.verbosity:
                 print(render(report, 10), file=sys.stderr, end="")
-        return result
+        if successful and run.timing_sample is not None:
+            save_history(self.cord_history, *run.timing_sample)
 
 
 class ProfileMixin(FastMixin):
