@@ -9,9 +9,16 @@ from ._native import compare, rank, render
 
 
 def main():
+    if sys.argv[1:2] == ["test"]:
+        from ._launcher import run_test
+
+        return run_test(sys.argv[2:])
     parser = argparse.ArgumentParser(prog="djangocord")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(
+        "test", help="Run the project test suite with DjangoCord and the configured runner."
+    )
     timings = commands.add_parser("timings", help="Rank test classes in a --durations log.")
     timings.add_argument("log", type=Path, nargs="?")
     report = commands.add_parser("report", help="Show setup candidates from a saved profile.")
