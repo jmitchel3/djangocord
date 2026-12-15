@@ -58,25 +58,71 @@ of validation, database operations and migration order.
 
 ## Fresh test database creation
 
-In a **disposable test process**, `accelerated(forward=True)` also looks for
-migrations consisting entirely of simple, ordered `CreateModel` operations.
-Use the context around the call that creates the test database. For the
-Django runner, use `--cord-migrate` with DjangoCord's runner.
+Use `--cord-migrate` with `djangocord test`, a DjangoCord test runner, or
+the explicit pytest plugin. In a standalone test process, you can instead
+wrap test database creation in `accelerated(forward=True)`. The default
+`accelerated()` retains the original rollback and restoration behavior.
 
-The Rust planner estimates how many related classes Django would render as
-each table is added. It requires dependencies to exist before each operation
-and enough repeated work to justify building a separate registry. Django
-executes the original migration in its original order and transaction.
-DjangoCord builds each new class once and returns a full registry. It never
-skips migrations, records synthetic successes, persists a database or
-retries failed SQL.
+```python
+from django.test.utils import setup_databases, teardown_databases
+from djangocord.migrate import accelerated
 
-Custom operations, mixed migrations, unresolved relations, model inheritance,
-custom fields, routers and model preparation listeners can all turn this path
-off. `stats.forward_creates` counts accelerated migrations and
-`stats.created_models` counts their tables. First compare with plain Django,
-including migration records, callbacks and resulting schema. The graph
-cost estimate selects a path, it isn't a timing or a count of SQL queries.
+
+with accelerated(forward=True) as stats:
+    databases = setup_databases(verbosity=1, interactive=False)
+try:
+    print(stats.forward_creates, stats.created_models)
+    print(stats.forward_operations, stats.forward_joins)
+finally:
+    teardown_databases(databases, verbosity=1)
+```
+
+Use only disposable test database settings with this example. The planner
+doesn't create a permanent database or a migration cache. Django executes
+the SQL in the original order with its own schema editor and transaction
+settings. DjangoCord never fakes a migration or retries SQL after a failure.
+If a test configuration already disables migrations, database creation
+has no migration work to accelerate.
+
+### Related table creation on SQLite and PostgreSQL
+
+For migrations made entirely of ordinary, ordered `CreateModel` operations,
+Rust estimates the cost of repeatedly rendering each connected group. It
+requires dependencies to exist before each operation and a margin to pay
+for a separate registry. This path builds each new class once and returns
+a full registry. It declines unknown fields, mixed operations, inheritance,
+unresolved relations and other shapes it cannot plan.
+
+`stats.forward_creates` counts these migrations and `stats.created_models`
+counts their tables. The planner's cost estimate is a selection heuristic.
+Use a separate profiled run for actual render counts.
+
+### Mixed PostgreSQL migrations
+
+DjangoCord can also render a working set of tables and their outgoing
+dependencies for built-in schema operations. The native graph invalidates
+stale model classes when a relation changes. Adjacent eligible operations
+can reuse the registry across migrations, with SQL and migration records
+still handled by Django at each step.
+
+This path covers eligible table creation, field additions, simple non-key
+column changes and removals, index and constraint changes, unique-together
+and model options. It rebuilds a full registry before data callbacks,
+custom operations and the final return. A migration can switch between
+both paths. `stats.forward_operations` counts completed projected operations.
+`stats.forward_joins` counts full registry rebuilds after them.
+
+Fake runs, custom executors, custom progress callbacks, unknown schema
+editors and routers prevent this mixed path. Unresolved relations, live
+models from unmigrated apps and observable `class_prepared` receivers also
+exclude private registries. An exception is the verified non-inheriting
+`HistoricalRecords.finalize` listener from django-simple-history 3.13.0,
+which ignores historical model classes. Other versions or additional
+unknown receivers keep the conservative behavior.
+
+Verify schema, generated data, migration records, callbacks and rollback
+behavior on your project before adopting either optimization.
+See [benchmarks](benchmarks.md) for reproducible workloads and controls.
 
 ## Understand a run
 
@@ -128,7 +174,7 @@ off by default. Use a separate run without profiling for timings.
 
 The planner uses private Django APIs. Use it only in test processes with disposable
 databases. Compare results with stock Django on your own migration history before
-enabling it in CI. Forward-only migration runs use Django unless you explicitly enable the option below.
+enabling it in CI. Forward-only migration runs use Django unless you explicitly set `forward=True`.
 The planner supports SQLite and PostgreSQL. It checks the applied steps from
 the first through the last rollback snapshot, including any retained steps in
 between. Django builds the earlier state. The planner checks its models before
