@@ -35,14 +35,22 @@ class EligibilityTests(unittest.TestCase):
                 self.assertIsNone(_requirements(migration))
 
     def test_scope_restores_execution_hooks_on_failure(self):
-        before = (MigrationExecutor.unapply_migration, Migration.apply)
+        def hooks():
+            return (
+                MigrationExecutor.unapply_migration,
+                Migration.apply,
+                Migration.unapply,
+                ModelState.render,
+            )
+
+        before = hooks()
         with self.assertRaisesRegex(RuntimeError, "deliberate"):
             with fast.accelerated():
-                with fast.accelerated(backend="python"):
-                    self.assertIsNot(MigrationExecutor.unapply_migration, before[0])
-                    self.assertIsNot(Migration.apply, before[1])
+                with fast.accelerated(backend="python", profile=True):
+                    for original, active in zip(before, hooks(), strict=True):
+                        self.assertIsNot(original, active)
                     raise RuntimeError("deliberate")
-        self.assertEqual((MigrationExecutor.unapply_migration, Migration.apply), before)
+        self.assertEqual(hooks(), before)
 
 
 def schema_round_trip(backend):
@@ -119,8 +127,145 @@ def schema_round_trip(backend):
             return (journal, before, middle, sql), active, len(renders)
 
 
+def mixed_history(ex, count, callbacks):
+    base = [
+        m.CreateModel("Author", [pk()]),
+        m.CreateModel(
+            "Book",
+            [pk(), ("author", f.ForeignKey("notes.Author", f.CASCADE)), ("slug", f.TextField())],
+        ),
+    ]
+    base.extend(
+        m.CreateModel(f"Reader{i}", [pk(), ("author", f.ForeignKey("notes.Author", f.CASCADE))])
+        for i in range(count)
+    )
+    add(ex, "notes", "base", base)
+
+    def read(apps, editor):
+        book = apps.get_model("notes", "Book")
+        review = apps.get_model("notes", "Review")
+        assert review._meta.get_field("book").remote_field.model is book
+        assert len(list(apps.get_models())) == count + 3
+        callbacks.append(
+            list(book.objects.using(editor.connection.alias).values_list("slug", flat=True))
+        )
+
+    parent = ("notes", "base")
+    for name, op in [
+        ("index", m.AddIndex("book", f.Index(fields=["slug"], name="book_slug_idx"))),
+        ("unique", m.AddConstraint("book", f.UniqueConstraint(fields=["slug"], name="slug_uniq"))),
+        (
+            "review",
+            m.CreateModel("Review", [pk(), ("book", f.ForeignKey("notes.Book", f.CASCADE))]),
+        ),
+        (
+            "owner",
+            m.AddField("review", "owner", f.ForeignKey("notes.Author", f.CASCADE, null=True)),
+        ),
+        ("read", m.RunPython(read, read)),
+        ("remove_unique", m.RemoveConstraint("book", "slug_uniq")),
+        ("remove_index", m.RemoveIndex("book", "book_slug_idx")),
+    ]:
+        add(ex, "notes", name, [op], parent)
+        parent = ("notes", name)
+    return [parent]
+
+
+def mixed_round_trip(backend, *, observe=False, count=12):
+    with postgres_trial() as ex:
+        callbacks, statements, events, seen, renders = [], [], [], [], []
+        latest = mixed_history(ex, count, callbacks)
+        move(ex, latest)
+        with ex.connection.cursor() as cursor:
+            cursor.execute("INSERT INTO notes_author (id) VALUES (1)")
+            cursor.execute("INSERT INTO notes_book (id, author_id, slug) VALUES (1, 1, 'keep')")
+        before = database_shape(ex)
+        render = ModelState.render
+
+        def snapshot(state, migration, fake=False):
+            events.append(migration.name)
+            if observe:
+                seen.append(
+                    (migration.name, sorted(model._meta.label for model in state.apps.get_models()))
+                )
+                book = state.apps.get_model("notes", "Book")
+                assert book._meta.get_field("author").remote_field.model is state.apps.get_model(
+                    "notes", "Author"
+                )
+            return unapply(state, migration, fake=fake)
+
+        def count_render(model, apps):
+            renders.append(model.name)
+            return render(model, apps)
+
+        def record(execute, statement, params, many, context):
+            if statement.split()[0] in ("CREATE", "ALTER", "DROP"):
+                statements.append((statement, params))
+            return execute(statement, params, many, context)
+
+        with (
+            patch.object(ModelState, "render", count_render),
+            ex.connection.execute_wrapper(record),
+            fast.accelerated(backend=backend) if backend else nullcontext() as stats,
+        ):
+            unapply = ex.unapply_migration
+            with patch.object(ex, "unapply_migration", snapshot):
+                move(ex, [("notes", "base")])
+            middle = database_shape(ex)
+            move(ex, latest)
+        assert before == database_shape(ex)
+        assert callbacks == [[], ["keep"], ["keep"]]
+        return (before, middle, statements, events, seen, callbacks), stats, len(renders)
+
+
 @unittest.skipUnless(os.environ.get("DFM_TEST_POSTGRES") == "1", "requires disposable PostgreSQL")
 class SchemaTests(unittest.TestCase):
+    def test_deferred_snapshot_still_validates_before_any_ddl(self):
+        for backend in (None, "python", "rust"):
+            with self.subTest(backend=backend), postgres_trial() as ex:
+                latest = mixed_history(ex, 2, [])
+                move(ex, latest)
+                before = database_shape(ex)
+                # A default rules out the scalar projection. This would be a
+                # local, deferred schema reversal if the model were valid.
+                invalid = m.AddField("book", "objects", f.TextField(null=True, default="x"))
+                ex.loader.graph.nodes[("notes", "remove_unique")].operations = [invalid]
+                statements = []
+
+                def record(execute, sql, params, many, context, log=statements):
+                    if sql.split()[0] in ("CREATE", "ALTER", "DROP"):
+                        log.append(sql)
+                    return execute(sql, params, many, context)
+
+                with (
+                    fast.accelerated(backend=backend) if backend else nullcontext() as stats,
+                    ex.connection.execute_wrapper(record),
+                    self.assertRaisesRegex(ValueError, "objects"),
+                ):
+                    move(ex, [("notes", "base")])
+                self.assertEqual(statements, [])
+                self.assertEqual(database_shape(ex), before)
+                if stats:
+                    self.assertEqual(stats.deferred_snapshots, 1)
+                    self.assertEqual(stats.schema_reversals, 0)
+
+    def test_deferred_snapshots_render_in_full_only_for_observers(self):
+        expected, _, _ = mixed_round_trip(None)
+        observed, _, _ = mixed_round_trip(None, observe=True)
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                actual, stats, renders = mixed_round_trip(backend)
+                visible, _, forced = mixed_round_trip(backend, observe=True)
+                self.assertEqual(actual, expected)
+                self.assertEqual(visible, observed)
+                # Only the two removals precede the reverse callback. The
+                # callback may install a listener for all subsequent steps.
+                self.assertEqual(stats.snapshots, 7)
+                self.assertEqual(stats.ordered_snapshots, 3)
+                self.assertEqual((stats.full_snapshots, stats.deferred_snapshots), (2, 2))
+                self.assertEqual(stats.schema_reversals, 6)
+                self.assertEqual(forced - renders, 2 * 15)
+
     def test_failed_ddl_is_atomic_and_never_retried(self):
         for reversing in (True, False):
             expected = self.failing_ddl(None, reversing)

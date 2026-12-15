@@ -71,6 +71,24 @@ def _has_unmigrated_models(state):
     return False
 
 
+def registry_fallback(state):
+    """What would be lost by rendering this state from model definitions?"""
+    if class_prepared.has_listeners():
+        return "class_prepared"
+    if "apps" not in vars(state):
+        return None
+    if state.apps._pending_operations:
+        # A later migration may resolve a lazy reference. StateApps validates
+        # all references on construction, unlike Django's running registry.
+        return "pending_relation"
+    # Deleting the final model leaves its AppConfig in Django's registry.
+    # An auto-created through model can still be registered under that label.
+    labels = state.apps.app_configs.keys() - state.real_apps
+    if labels.difference(label for label, _ in state.models):
+        return "empty_app"
+    return None
+
+
 def private_registry_allowed(connection, state):
     if connection.vendor == "postgresql":
         from django.db.backends.postgresql.schema import DatabaseSchemaEditor
@@ -81,10 +99,9 @@ def private_registry_allowed(connection, state):
     return (
         connection.SchemaEditorClass is DatabaseSchemaEditor
         and not settings.DATABASE_ROUTERS
-        and not class_prepared.has_listeners()
         and type(state) is ProjectState
+        and registry_fallback(state) is None
         and not _has_unmigrated_models(state)
-        and ("apps" not in vars(state) or not state.apps._pending_operations)
     )
 
 
@@ -168,29 +185,42 @@ def _requirements(migration):
     return tables, created, dependencies
 
 
-def schema_state(connection, migration, state, planner):
+def _schema_selection(state, required, graph):
+    tables, created, dependencies = required
+    if created.intersection(state.models):
+        return None
+    roots = (tables | dependencies) - created
+    selected = graph.dependencies(list(roots))
+    if selected is None or len(selected) >= len(state.models):
+        return None
+    if not all(key in state.models and plain_model(state.models[key]) for key in selected):
+        return None
+    return selected
+
+
+def can_defer_schema(migration, state, graph):
+    """Predict if unapply can use a smaller registry, without rendering it."""
+    required = _requirements(migration)
+    return bool(required and required[0]) and _schema_selection(state, required, graph) is not None
+
+
+def schema_state(connection, migration, state, planner, *, allow_lazy=False):
     """Keep partial registries private to one call of Django's apply/unapply."""
     if (
         connection.vendor != "postgresql"
         or not private_registry_allowed(connection, state)
-        or "apps" not in vars(state)
+        or (not allow_lazy and "apps" not in vars(state))
         or not migration.operations
     ):
         return None
     required = _requirements(migration)
     if required is None:
         return None
-    tables, created, dependencies = required
-    if created.intersection(state.models):
-        return None
-    roots = (tables | dependencies) - created
     graph = planner([(key, edges(model)) for key, model in state.models.items()])
-    selected = graph.dependencies(list(roots))
-    if selected is None or len(selected) >= len(state.models):
+    selected = _schema_selection(state, required, graph)
+    if selected is None:
         return None
-    if not all(plain_model(state.models[key]) for key in selected):
-        return None
-    return projection(state, selected), tables
+    return projection(state, selected), required[0]
 
 
 def restore_state(state, local, tables):

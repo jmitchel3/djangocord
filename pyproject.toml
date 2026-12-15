@@ -15,14 +15,16 @@ dependencies = []
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Framework :: Django :: 5.2",
+  "Framework :: Django :: 6.0",
+  "Framework :: Django :: 6.1",
   "Programming Language :: Python :: 3",
   "Programming Language :: Rust",
 ]
 
 [project.optional-dependencies]
-migrate = ["Django>=5.2,<5.3"]
-test = ["Django>=5.2,<6.1", "tblib>=3,<4"]
-all = ["Django>=5.2,<5.3", "tblib>=3,<4"]
+migrate = ["Django>=5.2,<6.2"]
+test = ["Django>=5.2,<6.2", "tblib>=3,<4"]
+all = ["Django>=5.2,<6.2", "tblib>=3,<4"]
 
 [project.scripts]
 djangocord = "djangocord.cli:main"
@@ -36,6 +38,8 @@ python-source = "src"
 module-name = "djangocord._native"
 features = ["pyo3/extension-module"]
 include = [
+  {path = "benchmarks/**/*.py", format = "sdist"},
+  {path = "docs/**/*.md", format = "sdist"},
   {path = "tests/**/*.py", format = "sdist"},
 ]
 
