@@ -22,6 +22,7 @@ impl Counters {
 
 struct Active {
     class: String,
+    fixture: bool,
     started: Instant,
     shareable: bool,
     stats: Counters,
@@ -31,6 +32,7 @@ struct Active {
 #[derive(Debug, Deserialize, Serialize)]
 struct Setup {
     class: String,
+    fixture: bool,
     nanos: u64,
     stats: Counters,
     fingerprint: Option<u64>,
@@ -73,12 +75,14 @@ impl Recorder {
         }
     }
 
-    fn begin(&mut self, class: String, shareable: bool) -> PyResult<()> {
+    #[pyo3(signature=(source,shareable,fixture=false))]
+    fn begin(&mut self, source: String, shareable: bool, fixture: bool) -> PyResult<()> {
         if self.active.is_some() {
             return Err(invalid("Nested setup observation"));
         }
         self.active = Some(Active {
-            class,
+            class: source,
+            fixture,
             shareable,
             started: Instant::now(),
             stats: Counters::default(),
@@ -145,6 +149,7 @@ impl Recorder {
             .ok_or_else(|| invalid("Missing setup observation"))?;
         self.batch.samples.push(Setup {
             class: a.class,
+            fixture: a.fixture,
             nanos: elapsed(a.started),
             fingerprint: (a.shareable && completed && a.stats.writes > 0)
                 .then(|| a.fingerprint.finish()),
@@ -162,6 +167,8 @@ impl Recorder {
 #[derive(Default, Debug, Serialize, Deserialize)]
 struct Class {
     name: String,
+    #[serde(default)]
+    fixture: bool,
     setups: usize,
     setup_ns: u64,
     #[serde(flatten)]
@@ -186,19 +193,22 @@ struct Report {
 }
 
 fn aggregate(batches: impl IntoIterator<Item = Batch>) -> Report {
-    let mut classes = BTreeMap::<String, Class>::new();
+    let mut classes = BTreeMap::<(bool, String), Class>::new();
     let mut workers = BTreeMap::new();
     let mut total = Counters::default();
     for batch in batches {
         *workers.entry(batch.worker).or_insert(0u64) += batch.elapsed_ns;
         total.add(&batch.totals);
         for s in batch.samples {
-            let row = classes.entry(s.class.clone()).or_insert_with(|| Class {
-                name: s.class,
-                first: s.fingerprint,
-                repeated: s.fingerprint.is_some(),
-                ..Class::default()
-            });
+            let row = classes
+                .entry((s.fixture, s.class.clone()))
+                .or_insert_with(|| Class {
+                    name: s.class,
+                    fixture: s.fixture,
+                    first: s.fingerprint,
+                    repeated: s.fingerprint.is_some(),
+                    ..Class::default()
+                });
             row.repeated &= s.fingerprint == row.first;
             row.stats.add(&s.stats);
             row.setup_ns += s.nanos;
@@ -275,19 +285,24 @@ pub fn render(input: &str, limit: usize) -> PyResult<String> {
     } else {
         writeln!(
             output,
-            "Review repeated setup writes for setUpTestData ({counts} candidates)."
+            "Review repeated setup writes ({counts} candidates)."
         )
         .unwrap();
-        writeln!(output, "  setup s    SQL s  calls  queries   writes  class").unwrap();
+        writeln!(
+            output,
+            "  setup s    SQL s  calls  queries   writes  source"
+        )
+        .unwrap();
         for row in r.classes.iter().filter(|c| c.repeated).take(limit) {
             writeln!(
                 output,
-                "{:>9.3} {:>8.3} {:>6} {:>8} {:>8}  {}",
+                "{:>9.3} {:>8.3} {:>6} {:>8} {:>8}  {} {}",
                 row.setup_ns as f64 / 1e9,
                 row.stats.database_ns as f64 / 1e9,
                 row.setups,
                 row.stats.queries,
                 row.stats.writes,
+                if row.fixture { "fixture" } else { "TestCase" },
                 row.name
             )
             .unwrap();
@@ -333,7 +348,7 @@ mod tests {
         let mut recorder = Recorder::new();
         for id in [1, 2] {
             recorder
-                .begin("library.Example".to_string(), eligible)
+                .begin("library.Example".to_string(), eligible, false)
                 .unwrap();
             recorder.query(&format!("SAVEPOINT {savepoint}_{id}"), "default", false);
             recorder.query(sql, "default", false);
