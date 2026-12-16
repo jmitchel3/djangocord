@@ -161,6 +161,13 @@ test IDs, skips or expected failures. Matching IDs alone cannot prove the
 assertions are equivalent. Read the test changes and rerun the unprofiled
 command. Compare medians with the same worker count and database conditions.
 
+Django reports record IDs when tests start, including repeated IDs. A custom
+runner can replace tests after discovery. If it bypasses the configured
+result class or the worker IDs disagree with Django's replayed events, the
+report is marked unsuccessful for comparison. This leaves Django's own exit
+status unchanged. Older reports remain readable and use discovery IDs, so
+regenerate both sides of a comparison if your runner can change the suite.
+
 ## pytest-django and xdist
 
 ```sh

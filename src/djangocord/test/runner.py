@@ -6,11 +6,12 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from time import perf_counter_ns
+from unittest import TestResult
 from unittest.mock import patch
 
 from django.db import connections
 from django.test import TestCase
-from django.test.runner import DiscoverRunner, ParallelTestSuite, RemoteTestRunner
+from django.test.runner import DiscoverRunner, ParallelTestSuite, RemoteTestResult, RemoteTestRunner
 from django.test.utils import iter_test_cases
 
 from djangocord._artifacts import load_history, save_history, write_report
@@ -59,11 +60,27 @@ def _migrations(enabled):
     return accelerated(forward=True)
 
 
+class _ExecutedTests:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._cord_ids = []
+
+    def startTest(self, test):
+        super().startTest(test)
+        self._cord_ids.append(test.id())
+
+
+class _RemoteResult(_ExecutedTests, RemoteTestResult):
+    pass
+
+
 class _RemoteRunner(RemoteTestRunner):
     def __init__(self, *, profile, migrate, **kwargs):
         super().__init__(**kwargs)
         self.profile = profile
         self.migrate = migrate
+        if profile:
+            self.resultclass = _RemoteResult
 
     def run(self, test):
         with (
@@ -73,7 +90,10 @@ class _RemoteRunner(RemoteTestRunner):
             start = perf_counter_ns()
             result = super().run(test)
             duration = perf_counter_ns() - start
-        result.events.append(("djangocord", duration, recorder.snapshot() if recorder else None))
+        ids = result._cord_ids if self.profile else ()
+        result.events.append(
+            ("djangocord", duration, recorder.snapshot() if recorder else None, ids)
+        )
         return result
 
 
@@ -82,11 +102,13 @@ class _ParallelSuite(ParallelTestSuite):
         self.runner_class = partial(_RemoteRunner, profile=profile, migrate=migrate)
         self.batches = []
         self.times = []
+        self.executed = []
 
     def handle_event(self, result, tests, event):
         if event[0] != "djangocord":
             return super().handle_event(result, tests, event)
-        _, duration, batch = event
+        _, duration, batch, ids = event
+        self.executed.extend(ids)
         if tests:
             self.times.append((_class_name(tests[0]), len(tests), duration))
         if batch is not None:
@@ -195,6 +217,18 @@ class FastMixin:
         with self._cord_measure("database_teardown"):
             return super().teardown_databases(*args, **kwargs)
 
+    def get_test_runner_kwargs(self):
+        kwargs = super().get_test_runner_kwargs()
+        if self._cord_profile_enabled and "resultclass" in kwargs:
+            base = kwargs["resultclass"] or getattr(self.test_runner, "resultclass", None)
+            if isinstance(base, type) and issubclass(base, TestResult):
+                # Preserve the project's result handling, including debug SQL.
+                class ObservedResult(_ExecutedTests, base):
+                    pass
+
+                kwargs["resultclass"] = ObservedResult
+        return kwargs
+
     def _schedule(self, suite):
         history = load_history(self.cord_history, "django")
         if history is None or self.reverse or self.shuffle is not False:
@@ -222,7 +256,7 @@ class FastMixin:
     def run_suite(self, suite, **kwargs):
         run = self._cord_run or _Run()
         profile = self._cord_profile_enabled
-        tests = [test.id() for test in iter_test_cases(suite)] if profile else []
+        expected = suite.countTestCases() if profile else 0
         if isinstance(suite, _ParallelSuite):
             history = self._schedule(suite)
             suite.configure(profile, self.cord_migrate)
@@ -246,6 +280,13 @@ class FastMixin:
                 elapsed = perf_counter_ns() - start
             batches = [recorder.snapshot()] if profile else []
         if profile:
+            # Django replays worker events by index. Reject a mismatch between
+            # the tests that actually ran and the IDs used to replay outcomes.
+            observed = getattr(result, "_cord_ids", None)
+            tests = suite.executed if isinstance(suite, _ParallelSuite) else observed or []
+            verified = observed == tests and len(tests) == result.testsRun == expected
+            if not verified:
+                run.timing_sample = None
             if self._cord_run is not None:
                 run.phase_ns["suite"] = elapsed
             run.profile_args = {
@@ -253,7 +294,7 @@ class FastMixin:
                 "elapsed_ns": elapsed,
                 "tests": tests,
                 "ran": result.testsRun,
-                "successful": result.wasSuccessful(),
+                "successful": result.wasSuccessful() and verified,
                 "skipped": [test.id() for test, _ in result.skipped],
                 "expected_failures": [test.id() for test, _ in result.expectedFailures],
             }
