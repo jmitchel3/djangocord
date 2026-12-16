@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -12,10 +13,11 @@ from unittest.mock import patch
 from django.db import connections
 from django.test import TestCase
 from django.test.runner import DiscoverRunner, ParallelTestSuite, RemoteTestResult, RemoteTestRunner
-from django.test.utils import iter_test_cases
 
 from djangocord._artifacts import load_history, save_history, write_report
 from djangocord._native import Recorder, render, summarize
+
+_active_profile = ContextVar("djangocord_test_profile", default=None)
 
 
 def _class_name(test):
@@ -23,12 +25,16 @@ def _class_name(test):
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+@contextmanager
 def _instrument(test, recorder):
     original = test._callSetUp
     name = _class_name(test)
     eligible = isinstance(test, TestCase)
 
     def measured():
+        # Restore before entering user code. A failing subtest can cause Django
+        # to pickle the test instance, even from inside setUp itself.
+        hook.close()
         recorder.begin(name, eligible)
         completed = False
         try:
@@ -37,19 +43,23 @@ def _instrument(test, recorder):
         finally:
             recorder.end(completed)
 
-    return patch.object(test, "_callSetUp", measured)
+    with ExitStack() as hook:
+        hook.enter_context(patch.object(test, "_callSetUp", measured))
+        yield
 
 
 @contextmanager
-def _record(suite):
+def _record():
     recorder = Recorder()
-    with ExitStack() as hooks:
+    with ExitStack() as hooks, ExitStack() as setup:
         for alias in connections:
             hooks.enter_context(connections[alias].execute_wrapper(recorder))
-        for test in iter_test_cases(suite):
-            if hasattr(test, "_callSetUp"):
-                hooks.enter_context(_instrument(test, recorder))
-        yield recorder
+        # Keep the recorder and cleanup hooks off the pickled worker result.
+        token = _active_profile.set((recorder, setup))
+        try:
+            yield recorder
+        finally:
+            _active_profile.reset(token)
 
 
 def _migrations(enabled):
@@ -68,6 +78,18 @@ class _ExecutedTests:
     def startTest(self, test):
         super().startTest(test)
         self._cord_ids.append(test.id())
+        profile = _active_profile.get()
+        if profile is not None and hasattr(test, "_callSetUp"):
+            recorder, setup = profile
+            setup.enter_context(_instrument(test, recorder))
+
+    def stopTest(self, test):
+        # Skipped tests may never call _callSetUp.
+        profile = _active_profile.get()
+        if profile is not None:
+            _, setup = profile
+            setup.close()
+        super().stopTest(test)
 
 
 class _RemoteResult(_ExecutedTests, RemoteTestResult):
@@ -85,7 +107,7 @@ class _RemoteRunner(RemoteTestRunner):
     def run(self, test):
         with (
             _migrations(self.migrate),
-            _record(test) if self.profile else nullcontext() as recorder,
+            _record() if self.profile else nullcontext() as recorder,
         ):
             start = perf_counter_ns()
             result = super().run(test)
@@ -273,7 +295,7 @@ class FastMixin:
         else:
             with (
                 _migrations(self.cord_migrate),
-                _record(suite) if profile else nullcontext() as recorder,
+                _record() if profile else nullcontext() as recorder,
             ):
                 start = perf_counter_ns()
                 result = super().run_suite(suite, **kwargs)
