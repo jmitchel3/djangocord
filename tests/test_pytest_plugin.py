@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from djangocord._native import compare, render
+from djangocord._native import History, compare, render
 
 SETTINGS = """
 DATABASES = {"default": {"ENGINE":"django.db.backends.sqlite3","NAME":":memory:"}}
@@ -69,7 +69,7 @@ class PytestIntegrationTests(unittest.TestCase):
         ]:
             (self.root / file).write_text(source, encoding="utf-8")
 
-    def execute(self, *args, expected=0):
+    def execute(self, *args, expected=0, finish_error=False):
         out = self.root / "profile.json"
         out.unlink(missing_ok=True)
         env = {
@@ -98,6 +98,10 @@ class PytestIntegrationTests(unittest.TestCase):
             cmd, cwd=self.root, env=env, text=True, capture_output=True, timeout=100
         )
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        if finish_error:
+            self.assertIn("late finish error", result.stderr)
+            self.assertFalse(out.exists())
+            return
         report = out.read_text(encoding="utf-8")
         self.assertNotIn("private-orm-value", report)
         self.assertNotIn("private-unit-value", report)
@@ -129,9 +133,49 @@ class PytestIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(serial, bad)
 
-    def test_warm_xdist_schedules_the_long_group_first_and_respects_explicit_order(self):
-        from djangocord._native import History
+    def test_final_session_status_controls_publication(self):
+        (self.root / "conftest.py").write_text(
+            """
+from pathlib import Path
+import pytest
 
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session):
+    if hasattr(session.config, "workerinput"):
+        return
+    mode = Path("finish").read_text()
+    if mode == "fail":
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    elif mode == "raise":
+        raise RuntimeError("late finish error")
+    elif mode == "interrupt":
+        pytest.exit("late finish error", returncode=2)
+""",
+            encoding="utf-8",
+        )
+        history = self.root / "history.json"
+        mode = self.root / "finish"
+        for args in ([], ["-n2", "--dist=loadfile"]):
+            with self.subTest(args=args):
+                seed = History("pytest-loadfile").update([("old.py", 1, 50)])
+                history.write_text(seed, encoding="utf-8")
+                mode.write_text("clean")
+                clean = self.execute(*args)
+                self.assertTrue(json.loads(clean)["successful"])
+                saved = history.read_bytes()
+                self.assertEqual(json.loads(saved)["groups"]["old.py"]["age"], 1)
+                mode.write_text("fail")
+                failed = self.execute(*args, expected=1)
+                self.assertFalse(json.loads(failed)["successful"])
+                with self.assertRaises(ValueError):
+                    compare(clean, failed)
+                self.assertEqual(history.read_bytes(), saved)
+                for failure, status in (("raise", 1), ("interrupt", 2)):
+                    mode.write_text(failure)
+                    self.execute(*args, expected=status, finish_error=True)
+                    self.assertEqual(history.read_bytes(), saved)
+
+    def test_warm_xdist_schedules_the_long_group_first_and_respects_explicit_order(self):
         files = [f"test_group{i}.py" for i in range(5)]
         for i, file in enumerate(files):
             (self.root / file).write_text(
