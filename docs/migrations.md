@@ -185,6 +185,10 @@ plain Python mixins before `models.Model` and the database-only
 `TrigramExtension` and `VectorExtension` operations. The extension packages
 are optional. Django handles fake rollbacks, unknown operations in the
 rendered interval, proxy models and multi-table inheritance.
+If a model deleted in that interval may have relations, DjangoCord delegates
+the rollback to Django before the first reversal (`deleted_relation`). A reverse
+data migration can still see those relations on a surviving model even after
+the related model was deleted.
 The hooks are process-wide while installed, so keep
 other migration runners out of that process.
 
