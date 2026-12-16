@@ -71,7 +71,9 @@ class _Session:
         self.nodes = 0
         self.batches = []
         self.failed_worker = False
+        self.failed_subtest = False
         self.collected = []
+        self.each_expected = Counter()
         self.started = []
         self.finished = []
         self.skipped = []
@@ -96,7 +98,12 @@ class _Session:
 
     @pytest.hookimpl(optionalhook=True)
     def pytest_xdist_node_collection_finished(self, node, ids):
-        if not self.nodes:
+        if self.dist == "each":
+            # One collected item per worker. Preserve duplicate IDs in the
+            # report, but don't let one worker make up for missing work on another.
+            self.collected.extend(ids)
+            self.each_expected.update((node, nodeid) for nodeid in ids)
+        elif not self.nodes:
             self.collected = list(ids)
         elif self.collected != list(ids):
             self.failed_worker = True
@@ -165,12 +172,17 @@ class _Session:
         if self.worker or (not self.report and self.history is None):
             return
         nodeid = report.nodeid
-        if report.when == "setup":
-            self.started.append(nodeid)
-        if report.when == "call" or (report.when == "setup" and not report.passed):
-            self.finished.append(nodeid)
         if report.skipped:
             (self.xfailed if hasattr(report, "wasxfail") else self.skipped).append(nodeid)
+        if isinstance(report, getattr(pytest, "SubtestReport", ())):
+            # pytest 9 reports the parent call too, including the children's time.
+            self.failed_subtest |= report.failed
+            return
+        item = (getattr(report, "node", None), nodeid) if self.each_expected else nodeid
+        if report.when == "setup":
+            self.started.append(item)
+        if report.when == "call" or (report.when == "setup" and not report.passed):
+            self.finished.append(item)
         if self.history is not None:
             key = (
                 nodeid.rsplit("::", 1)[0] if self.mode == "loadscope" else nodeid.split("::", 1)[0]
@@ -199,7 +211,10 @@ class _Session:
             not exitstatus
             and not self.failed_worker
             and self.started
-            and Counter(self.collected) == Counter(self.started) == Counter(self.finished)
+            and not self.failed_subtest
+            and (self.each_expected or Counter(self.collected))
+            == Counter(self.started)
+            == Counter(self.finished)
         )
         if complete:
             observations = [(name, n, self.times[name]) for name, n in self.sizes.items()]
