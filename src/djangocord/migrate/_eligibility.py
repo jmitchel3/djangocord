@@ -114,6 +114,43 @@ def replay_interval(executor, plan, full_plan):
     return []
 
 
+def _state_operations(operations):
+    for op in operations:
+        yield op
+        if nested := getattr(op, "state_operations", None):
+            yield from _state_operations(nested)
+
+
+def deletes_related_model(state, steps):
+    """A cloned Django registry can retain reverse relations after deletion.
+
+    Rebuilding it from surviving definitions loses those relations. Check the
+    entire rendered interval before taking a snapshot, including retained steps.
+    """
+    changed = set()
+    for step in steps:
+        app = step.app_label
+        for op in _state_operations(step.operations):
+            if type(op) is migrations.DeleteModel:
+                key = app, op.name_lower
+                model = state.models.get(key)
+                if (
+                    key in changed
+                    or model is None
+                    or any(field.is_relation for field in model.fields.values())
+                ):
+                    return True
+            # The initial definitions cannot rule out relations for these
+            # models. Avoid executing state operations twice to find out.
+            elif type(op) is migrations.CreateModel:
+                changed.add((app, op.name_lower))
+            elif type(op) is migrations.RenameModel:
+                changed.add((app, op.new_name_lower))
+            elif type(op) in (migrations.AddField, migrations.AlterField) and op.field.is_relation:
+                changed.add((app, op.model_name_lower))
+    return False
+
+
 def data_only(op):
     return type(op) is migrations.RunPython or (
         type(op) in (migrations.RunSQL, migrations.SeparateDatabaseAndState)

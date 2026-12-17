@@ -4,6 +4,7 @@ import os
 import unittest
 from contextlib import nullcontext
 
+from django.db.migrations.executor import MigrationExecutor
 from django.db.models.signals import class_prepared
 from test_batches import fixture as columns
 from test_compatibility import database_shape, postgres_trial
@@ -12,6 +13,46 @@ from test_leaves import fixture as children
 from test_migrations import add, f, fast, m, move, pk, trial
 
 BASE = ("notes", "base")
+
+
+def deleted_relation(database, backend, many, progress):
+    with database() as ex:
+        removed, latest = ("notes", "delete"), ("notes", "read")
+        observed = []
+
+        def write_relations(apps, editor):
+            writer = apps.get_model("notes", "Writer")
+            names = sorted(field.name for field in writer._meta.get_fields() if field.is_relation)
+            observed.append(names)
+            writer.objects.using(editor.connection.alias).update(audit=",".join(names) or "none")
+
+        relation = (
+            f.ManyToManyField("notes.Writer") if many else f.ForeignKey("notes.Writer", f.CASCADE)
+        )
+        add(
+            ex,
+            *BASE,
+            [
+                m.CreateModel("Writer", [pk(), ("audit", f.TextField())]),
+                m.CreateModel("Book", [pk(), ("author", relation)]),
+            ],
+        )
+        add(ex, *removed, [m.DeleteModel("Book")], BASE)
+        add(ex, *latest, [m.RunPython(m.RunPython.noop, write_relations)], removed)
+
+        def migrate(target):
+            executor = MigrationExecutor(ex.connection, (lambda *_: None) if progress else None)
+            executor.loader.graph = ex.loader.graph
+            state = executor.migrate([target])
+            return state.apps.get_model("notes", "Writer").objects.using(ex.connection.alias)
+
+        migrate(latest).create(audit="before")
+        before = database_shape(ex)
+        with fast.accelerated(backend=backend) if backend else nullcontext() as stats:
+            middle = migrate(BASE).get().audit
+            after = migrate(latest).get().audit
+        assert before == database_shape(ex)
+        return (observed, middle, after), stats
 
 
 def history(ex, case, log):
@@ -168,6 +209,32 @@ def attach_during_restore(database, backend, when):
 
 
 class RegistryTests(unittest.TestCase):
+    def test_nested_deletion_falls_back_before_a_failing_callback(self):
+        with trial() as ex:
+            calls = []
+
+            def fail(apps, editor):
+                calls.append("reverse")
+                raise RuntimeError("failed once")
+
+            add(ex, *BASE, [m.CreateModel("Writer", [pk()]), m.CreateModel("Book", [pk()])])
+            change = m.SeparateDatabaseAndState(
+                state_operations=[
+                    m.AddField("book", "writer", f.ForeignKey("notes.Writer", f.CASCADE)),
+                    m.DeleteModel("Book"),
+                ]
+            )
+            add(ex, "notes", "change", [change], BASE)
+            add(ex, "notes", "read", [m.RunPython(m.RunPython.noop, fail)], ("notes", "change"))
+            move(ex, [("notes", "read")])
+            before = database_shape(ex)
+            with fast.accelerated() as stats, self.assertRaisesRegex(RuntimeError, "failed once"):
+                move(ex, [BASE])
+            self.assertEqual(stats.fallback_reasons, {"deleted_relation": 1})
+            self.assertEqual(stats.snapshots, 0)
+            self.assertEqual(calls, ["reverse"])
+            self.assertEqual(database_shape(ex), before)
+
     def test_reverse_noop_keeps_both_child_projections(self):
         with trial() as ex:
             children(ex, 2)
@@ -216,6 +283,17 @@ class RegistryTests(unittest.TestCase):
                     self.assertEqual((stats.snapshots, stats.partial_fallbacks), (1, 1))
 
     def compare(self, database):
+        for many in (False, True):
+            for progress in (False, True):
+                expected, _ = deleted_relation(database, None, many, progress)
+                self.assertEqual(expected, ([["book"]], "book", "book"))
+                for backend in ("python", "rust"):
+                    with self.subTest(many=many, progress=progress, backend=backend):
+                        actual, stats = deleted_relation(database, backend, many, progress)
+                        self.assertEqual(actual, expected)
+                        self.assertEqual((stats.plans, stats.snapshots), (0, 0))
+                        self.assertEqual(stats.fallback_reasons, {"deleted_relation": 1})
+
         for case in ("empty_app", "pending_relation", "listener", "late_listener"):
             expected, _ = exercise(database, case, None)
             if case == "empty_app":

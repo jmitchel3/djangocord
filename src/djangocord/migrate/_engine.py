@@ -19,6 +19,7 @@ from ._batches import reapply as reapply_plan
 from ._eligibility import (
     _supported,
     data_only,
+    deletes_related_model,
     observer_steps,
     replay_interval,
     sqlite_extra_renders,
@@ -190,6 +191,8 @@ class _Plan:
         if not self.saved:
             if not supported_prefix(state):
                 return self.fallback("unsupported_model", original, migration, state, preserve)
+            if deletes_related_model(state, self.steps):
+                return self.fallback("deleted_relation", original, migration, state, preserve)
             if self.connection.vendor == "sqlite" and sqlite_extra_renders(
                 state, self.steps, self.targets
             ):
