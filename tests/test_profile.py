@@ -20,7 +20,7 @@ class ProfileTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    def profile(self, *options, labels=LABELS, expected=0, shared=False):
+    def profile(self, *options, labels=LABELS, expected=0, shared=False, messages=()):
         report = self.root / "run" / "profile.json"
         report.unlink(missing_ok=True)
         env = dict(os.environ)
@@ -45,7 +45,33 @@ class ProfileTests(unittest.TestCase):
         )
         self.assertEqual(p.returncode, expected, p.stderr)
         self.assertIn("DjangoCord", p.stderr)
+        for message in messages:
+            self.assertIn(message, p.stderr)
         return report.read_text(encoding="utf-8")
+
+    def test_completed_instances_are_collectible_before_suite_teardown(self):
+        report = json.loads(self.profile(labels=["profile_app.Lifetime"]))
+        self.assertEqual(report["ran"], 3)
+        self.assertTrue(report["successful"])
+
+    def test_setup_patch_is_restored_on_each_exit_path(self):
+        report = self.profile(
+            labels=["profile_app.Cleanup"],
+            expected=1,
+            messages=("AssertionError: setup failed", "RuntimeError: body error"),
+        )
+        self.assertEqual(json.loads(report)["skipped"], ["profile_app.Cleanup.test_skip"])
+
+    def test_parallel_subtests_retain_their_assertion_failures(self):
+        for case in ("PlainSubtest", "DjangoSubtest"):
+            with self.subTest(case=case):
+                report = self.profile(
+                    "--parallel=2",
+                    labels=["profile_app.Plain.test_ok", "profile_app." + case],
+                    expected=1,
+                    messages=("AssertionError: subtest assertion", "FAILED (failures=1)"),
+                )
+                self.assertFalse(json.loads(report)["successful"])
 
     def test_serial_parallel_and_reuse(self):
         serial = self.profile()

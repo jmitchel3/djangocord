@@ -1,7 +1,9 @@
 """Synthetic SQLite workload for process-level tests. No project settings required."""
 
+import gc
 import os
 import unittest
+import weakref
 
 import django
 from django.conf import settings
@@ -84,6 +86,55 @@ class Transactional(TransactionTestCase):
 class Broken(TestCase):
     def test_failure(self):
         self.fail("deliberate fixture failure")
+
+
+class Lifetime(unittest.TestCase):
+    previous = []
+
+    def check_previous(self):
+        gc.collect()
+        for ref in self.previous:
+            self.assertIsNone(ref(), "a completed test is still live")
+        self.previous.append(weakref.ref(self))
+
+    test_first = test_second = test_third = check_previous
+
+
+class Cleanup(unittest.TestCase):
+    def run(self, result=None):
+        try:
+            return super().run(result)
+        finally:
+            self.assertNotIn("_callSetUp", vars(self))
+
+    def setUp(self):
+        if self._testMethodName == "test_setup_failure":
+            self.fail("setup failed")
+
+    def test_success(self):
+        pass
+
+    @unittest.skip("no setup")
+    def test_skip(self):
+        pass
+
+    def test_setup_failure(self):
+        self.fail("should not run")
+
+    def test_exception(self):
+        raise RuntimeError("body error")
+
+
+class PlainSubtest(unittest.TestCase):
+    def test_failure(self):
+        with self.subTest(n=1):
+            self.fail("subtest assertion")
+
+
+class DjangoSubtest(SimpleTestCase):
+    def test_failure(self):
+        with self.subTest(n=1):
+            self.fail("subtest assertion")
 
 
 if __name__ == "__main__":
