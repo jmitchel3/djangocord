@@ -1,14 +1,17 @@
 """Call the console entry point from another directory with an actual project."""
 
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from djangocord._launcher import _configure_start_method
+from djangocord._native import compare
 
 
 class LauncherTests(unittest.TestCase):
@@ -25,7 +28,8 @@ class LauncherTests(unittest.TestCase):
             _configure_start_method((5, 2), ["--parallel"])
             mp.set_start_method.assert_called_once_with("spawn")
 
-    def test_preserves_custom_runner_arguments_and_exit_codes(self):
+    @contextmanager
+    def custom_project(self):
         with tempfile.TemporaryDirectory() as root:
             project = Path(root) / "backend"
             project.mkdir()
@@ -46,13 +50,24 @@ INSTALLED_APPS=[]
                 encoding="utf-8",
             )
             (project / "myrunner.py").write_text(
-                """from django.test.runner import DiscoverRunner
+                """import os
+import unittest
+from django.test.runner import DiscoverRunner
 class ProjectRunner(DiscoverRunner):
     def setup_test_environment(self,**kwargs):
         print("CUSTOM ENVIRONMENT")
         super().setup_test_environment(**kwargs)
+    def run_suite(self, suite, **kwargs):
+        from test_demo import One, Two
+        mode = os.environ.get("CORD_SUITE")
+        if mode == "substitute":
+            suite = unittest.TestSuite([Two("test_b")])
+        elif mode == "duplicate":
+            suite = unittest.TestSuite([One("test_a"), One("test_a")])
+        elif mode == "opaque":
+            return unittest.TextTestRunner().run(suite)
+        return super().run_suite(suite, **kwargs)
     def teardown_databases(self,*args,**kwargs):
-        import os
         super().teardown_databases(*args,**kwargs)
         if os.environ.get("CORD_FAIL_TEARDOWN"):
             raise RuntimeError("teardown failed")
@@ -60,13 +75,19 @@ class ProjectRunner(DiscoverRunner):
                 encoding="utf-8",
             )
             (project / "test_demo.py").write_text(
-                """from django.test import SimpleTestCase
+                """import unittest
+from django.test import SimpleTestCase
 class One(SimpleTestCase):
     def test_a(self): pass
 class Two(SimpleTestCase):
     def test_b(self): pass
 class Three(SimpleTestCase):
     def test_bad(self): self.fail("intentional error")
+class Outcomes(SimpleTestCase):
+    @unittest.skip("intentional")
+    def test_skip(self): pass
+    @unittest.expectedFailure
+    def test_expected(self): self.fail("expected")
 """,
                 encoding="utf-8",
             )
@@ -91,6 +112,10 @@ class Three(SimpleTestCase):
                     env=env,
                 )
 
+            yield Path(root), run
+
+    def test_preserves_custom_runner_arguments_and_exit_codes(self):
+        with self.custom_project() as (root, run):
             ok = run(
                 "test_demo.One",
                 "test_demo.Two",
@@ -118,9 +143,38 @@ class Three(SimpleTestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn("intentional error", bad.stderr)
 
-    def test_report_counts_accelerated_models_during_real_database_setup(self):
-        import json
+    def test_reports_follow_execution_after_custom_runner_changes(self):
+        with self.custom_project() as (root, run):
+            report = root / "report.json"
 
+            def profile(mode, *labels):
+                with patch.dict(os.environ, CORD_SUITE=mode):
+                    result = run(*labels, "--cord-report=report.json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return report.read_text(encoding="utf-8")
+
+            original = profile("original", "test_demo.One")
+            substituted = profile("substitute", "test_demo.One")
+            self.assertEqual(json.loads(substituted)["tests"], ["test_demo.Two.test_b"])
+            self.assertTrue(json.loads(substituted)["successful"])
+            with self.assertRaises(ValueError):
+                compare(original, substituted)
+            duplicate = profile("duplicate", "test_demo.One", "test_demo.Two")
+            self.assertEqual(json.loads(duplicate)["tests"], ["test_demo.One.test_a"] * 2)
+            self.assertIn("2 matching tests", compare(duplicate, duplicate))
+            opaque = profile("opaque", "test_demo.One")
+            with self.assertRaises(ValueError):
+                compare(opaque, opaque)
+
+            labels = ("test_demo.One", "test_demo.Outcomes")
+            serial = profile("original", *labels)
+            parallel = profile("original", *labels, "--parallel=2", "--reverse")
+            self.assertIn("3 matching tests", compare(serial, parallel))
+            data = json.loads(parallel)
+            self.assertEqual(data["skipped"], ["test_demo.Outcomes.test_skip"])
+            self.assertEqual(data["expected_failures"], ["test_demo.Outcomes.test_expected"])
+
+    def test_report_counts_accelerated_models_during_real_database_setup(self):
         with tempfile.TemporaryDirectory() as root:
             project = Path(root)
             migrations = project / "sample" / "migrations"
