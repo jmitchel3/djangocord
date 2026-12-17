@@ -93,17 +93,29 @@ for a separate registry. This path builds each new class once and returns
 a full registry. It declines unknown fields, mixed operations, inheritance,
 unresolved relations and other shapes it cannot plan.
 
+Projects can apply this optimization after Django's auth and contenttypes
+migrations. DjangoCord recognizes the built-in historical managers on
+`User`, `Group`, `Permission` and `ContentType`. Custom managers, subclasses
+and managers on the new tables still prevent this batch.
+
 `stats.forward_creates` counts these migrations and `stats.created_models`
 counts their tables. The planner's cost estimate is a selection heuristic.
 Use a separate profiled run for actual render counts.
 
-### Mixed PostgreSQL migrations
+### Mixed migrations on SQLite and PostgreSQL
 
 DjangoCord can also render a working set of tables and their outgoing
 dependencies for built-in schema operations. The native graph invalidates
 stale model classes when a relation changes. Adjacent eligible operations
 can reuse the registry across migrations, with SQL and migration records
 still handled by Django at each step.
+
+On both databases, DjangoCord looks ahead up to 12 operations to estimate
+how many model classes Django would reload. It starts a private registry
+only when the estimated savings cover the working set and a full registry
+rebuild. It checks each operation again when Django reaches it. Key changes
+that can rebuild referencing tables and field additions or alterations
+with callable defaults use Django's complete registry.
 
 This path covers eligible table creation, field additions, simple non-key
 column changes and removals, index and constraint changes, unique-together

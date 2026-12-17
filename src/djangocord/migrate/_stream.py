@@ -1,15 +1,21 @@
-"""Private table projections for built-in forward PostgreSQL schema operations.
+"""Private table projections for built-in forward schema operations.
 
 A migration's original schema editor, deferred SQL and transaction stay in
 Django. A complete ProjectState remains available at every observable boundary.
 """
 
 from contextvars import ContextVar
+from itertools import islice
 
 from django.core.management.commands.migrate import Command
 from django.db import migrations as m
 from django.db.migrations.executor import MigrationExecutor
-from django.db.migrations.state import ProjectState, StateApps
+from django.db.migrations.state import (
+    ProjectState,
+    StateApps,
+    get_related_models_recursive,
+    get_related_models_tuples,
+)
 
 from ._eligibility import _model_supported, standard_methods
 from ._planner import edges, field_edges
@@ -22,6 +28,7 @@ from ._schema import (
 )
 
 _active = ContextVar("djangocord_forward_stream", default=None)
+_LOOKAHEAD = 12
 
 
 def _standard_progress(executor):
@@ -171,14 +178,15 @@ class _TableState(ProjectState):
 
 
 class _Forward:
-    def __init__(self, scope, executor, state):
+    def __init__(self, scope, executor, state, restore):
         self.scope = scope
         self.executor = executor
+        self.restore = restore
         self.state = state
         self.registry = None
         self.deferred = False
         self.migration = None
-        self.last = False
+        self.following = []
 
     def full(self):
         if self.deferred:
@@ -187,11 +195,17 @@ class _Forward:
             self.scope.stats.forward_joins += 1
         self.registry = None
 
-    def project(self, step):
+    def selection(self, step):
         operation = step.operations[0]
         info = _tables(step, operation, self.state)
         if not info:
             return None
+        if type(operation) in (m.AddField, m.AlterField):
+            # SQLite may rebuild referencing tables for key changes. Let Django
+            # also run callable defaults with the complete registry available.
+            field = operation.field
+            if field.primary_key or (field.has_default() and callable(field.default)):
+                return None
         key, roots = info
         if self.registry is None:
             self.registry = _Registry(self.state, self.scope.planner)
@@ -200,6 +214,69 @@ class _Forward:
             return None
         if not all(_simple(self.state.models[k]) for k in keys):
             return None
+        return key, roots, keys
+
+    def candidates(self, index):
+        # Only inspect built-in operations. Never execute state_forwards to
+        # predict a later definition or look through a custom migration.
+        for operation in self.migration.operations[index : index + _LOOKAHEAD]:
+            yield self.migration, operation
+        for migration, _ in self.following:
+            if not standard_methods(migration, self.restore) or not migration.operations:
+                break
+            for operation in migration.operations:
+                yield migration, operation
+
+    def worthwhile(self, index):
+        """Charge for a full registry before starting a run of local edits."""
+        if "apps" not in vars(self.state):
+            return False
+        budget = len(self.state.models) + 2
+        projected = set()
+        # Bound planning even for a long run of disconnected tables.
+        for migration, operation in islice(self.candidates(index), _LOOKAHEAD):
+            step = m.Migration(migration.name, migration.app_label)
+            step.operations = [operation]
+            selection = self.selection(step)
+            if selection is None:
+                break
+            key, roots, keys = selection
+            relational = (
+                type(operation) is m.CreateModel
+                or (type(operation) in (m.AddField, m.AlterField) and operation.field.is_relation)
+                or (
+                    type(operation) is m.RemoveField
+                    and self.state.models[key].fields[operation.name].is_relation
+                )
+            )
+            related = get_related_models_recursive if relational else get_related_models_tuples
+            # Like Django, include neighbours of the table's outgoing references
+            # even for a delayed, non-relational reload.
+            seeds = set(roots)
+            if not relational:
+                seeds.update(edges(self.state.models[key]))
+            affected = seeds.copy()
+            for root in seeds:
+                model = self.state.apps.all_models.get(root[0], {}).get(root[1])
+                if model is None:
+                    return False
+                affected.update(related(model))
+            # Adjacent operations share their dependencies. Pay once for
+            # each new class and once per change to the target table.
+            budget += len(set(keys) - projected) + 1
+            projected.update(keys)
+            budget -= len(affected.intersection(self.state.models))
+            if budget < 0:
+                return True
+        return False
+
+    def project(self, step, index):
+        if not self.deferred and not self.worthwhile(index):
+            return None
+        selection = self.selection(step)
+        if selection is None:
+            return None
+        key, _, keys = selection
         return key, _TableState(self.state, keys, self.registry, step)
 
     def apply(self, original, editor):
@@ -214,13 +291,13 @@ class _Forward:
         # operation.atomic, migration.atomic and deferred SQL in the same editor.
         step = m.Migration(migration.name, migration.app_label)
         step.atomic = migration.atomic
-        for operation in migration.operations:
+        for index, operation in enumerate(migration.operations):
             step.operations = [operation]
             selection = None
             if len(self.state.models) >= 8 and private_registry_allowed(
                 self.executor.connection, self.state
             ):
-                selection = self.project(step)
+                selection = self.project(step, index)
             if selection is None:
                 self.full()
                 original(step, self.state, editor)
@@ -236,7 +313,7 @@ class _Forward:
             vars(self.state).pop("apps", None)
             self.deferred = True
             self.scope.stats.forward_operations += 1
-        if self.last:
+        if not self.following:
             self.full()
         return self.state
 
@@ -257,7 +334,7 @@ def stream_forward(scope, executor, state, plan, full_plan, fake, fake_initial, 
         or fake_initial
         or type(executor) is not MigrationExecutor
         or type(state) is not ProjectState
-        or executor.connection.vendor != "postgresql"
+        or executor.connection.vendor not in ("postgresql", "sqlite")
         or "apply_migration" in vars(executor)
         or not _standard_progress(executor)
         or not isinstance(plan, (list, tuple))
@@ -269,12 +346,12 @@ def stream_forward(scope, executor, state, plan, full_plan, fake, fake_initial, 
     sequence = [pair for pair in full_plan if pair[0] in pending]
     if len(sequence) != len(pending) or not private_registry_allowed(executor.connection, state):
         return None
-    run = _Forward(scope, executor, state)
+    run = _Forward(scope, executor, state, restore)
     token = _active.set(run)
     try:
         for index, pair in enumerate(sequence):
             migration = pair[0]
-            run.last = index == len(sequence) - 1
+            run.following = sequence[index + 1 : index + _LOOKAHEAD]
             if not standard_methods(migration, restore) or not _standard_progress(executor):
                 run.full()
                 run.migration = None
