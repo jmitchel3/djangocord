@@ -187,12 +187,20 @@ The controller waits for pytest to finish before publishing results. A late
 failure leaves timing history unchanged. If a finish hook raises, an older
 report can still be on disk. Check the command exit status before using it.
 
-The plugin reorders whole work units only with xdist's `loadfile` or
-`loadscope` distribution. It honors `--no-loadscope-reorder`. Other
-distribution modes keep their own schedulers. A serial run can seed file
-timings. Use separate history files for files and scopes. Keep the plugin
-off for a baseline with the same pytest options. Use the same test selection
-when comparing reports.
+The plugin reorders whole files or scopes with pytest-xdist 3.8 and 3.9 in
+`loadfile` or `loadscope` mode. It honors `--no-loadscope-reorder`. Other
+modes and versions keep xdist's scheduler. A serial run can seed file
+timings. Use separate history files for files and scopes.
+
+xdist gives each worker a group, then offers it another when two or fewer
+tests remain. When all groups have at most two tests and fit in the first
+two assignments per worker, DjangoCord tries pairing large groups with
+small ones. For longer queues, it estimates when each worker will ask for
+more work. It assumes equal time per test within each group and changes
+the order only if the estimated finish time improves by more than 1%.
+One slow test can change which worker gets the next group. Compare whole
+commands with the same test selection and worker count, with the plugin
+off for the baseline.
 
 With pytest 9, DjangoCord counts each parent test once and uses its elapsed
 time, which includes its subtests. Skipped subtests are recorded under the
