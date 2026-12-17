@@ -10,6 +10,19 @@ import pytest
 from ._artifacts import load_history, save_history, write_report
 from ._native import Recorder, render, summarize
 
+_pending = pytest.StashKey()
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_cmdline_main(config):
+    # Only the command result includes changes from all session-finish wrappers.
+    # An exception escaping the command must leave the previous artifacts alone.
+    status = yield
+    publish = config.stash.get(_pending, None)
+    if publish is not None:
+        publish(status)
+    return status
+
 
 def pytest_addoption(parser):
     group = parser.getgroup("djangocord")
@@ -187,16 +200,19 @@ class _Session:
         if batch:
             self.batches.append(batch)
 
-    @pytest.hookimpl(tryfirst=True)
-    def pytest_sessionfinish(self, session, exitstatus):
-        if self.worker:
-            if self.recorder is not None:
-                self.config.workeroutput["djangocord"] = self.recorder.snapshot()
-            return
-        if self.history is None and self.recorder is None:
-            return
+    @pytest.hookimpl(wrapper=True, tryfirst=True)
+    def pytest_sessionfinish(self):
+        # xdist sends workeroutput as its own finish wrapper unwinds.
+        if self.worker and self.recorder is not None:
+            self.config.workeroutput["djangocord"] = self.recorder.snapshot()
+        result = yield
+        if not self.worker and (self.history is not None or self.recorder is not None):
+            self.config.stash[_pending] = self._publish
+        return result
+
+    def _publish(self, exitstatus):
         complete = (
-            not exitstatus
+            exitstatus == pytest.ExitCode.OK
             and not self.failed_worker
             and self.started
             and Counter(self.collected) == Counter(self.started) == Counter(self.finished)

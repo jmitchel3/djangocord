@@ -176,6 +176,10 @@ Fixture reporting covers user-defined function-scoped fixtures. Dynamic
 nested fixture setup is charged to the outer fixture once. Session, module
 and class fixtures can still contribute to total SQL.
 
+The controller waits for pytest to finish before publishing results. A late
+failure leaves timing history unchanged. If a finish hook raises, an older
+report can still be on disk. Check the command exit status before using it.
+
 The plugin reorders whole work units only with xdist's `loadfile` or
 `loadscope` distribution. It honors `--no-loadscope-reorder`. Other
 distribution modes keep their own schedulers. A serial run can seed file
