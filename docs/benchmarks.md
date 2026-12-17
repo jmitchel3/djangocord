@@ -52,6 +52,49 @@ DFM_TEST_POSTGRES=1 python benchmarks/fresh.py --postgres --models 40 80 --round
 DFM_TEST_POSTGRES=1 python benchmarks/compare.py --postgres --models 40 --rounds 4 --controls --profile
 ```
 
+## Real migration histories
+
+Run the public migrations from Wagtail 8.1.1, django-allauth 65.23.1 and
+django-oscar 4.2.1 with Django 5.2.20. The benchmark includes its dependency
+pins. From the repository root, use `uv`, Python 3.12 and a Rust toolchain to
+build this checkout. For both databases, first configure the
+[disposable PostgreSQL service](migrations.md#verify-and-benchmark) with
+`DFM_TEST_POSTGRES=1`, `PGHOST`, `PGPORT`, `PGUSER` and, if needed,
+`PGPASSWORD`. The reference environment used PostgreSQL 17.
+
+```sh
+uv run --no-project --with . benchmarks/real_histories.py --database both --rounds 3
+```
+
+Omit `--database both` for in-memory SQLite alone. Use `--database postgres`
+for PostgreSQL alone. Each trial starts with a new database. Only the
+administrative connection creates and drops the temporary PostgreSQL database.
+The application's default connection points at that temporary database.
+
+The command prints a migration census and a Markdown table. The table counts
+nodes in Django's active migration graph. Squashed migrations can make that
+count differ from both files on disk and rows in `django_migrations`.
+Versions, individual timings and planner decisions go to standard error.
+
+For a shorter run, select one case with `--case`.
+
+| Case | Work measured |
+| --- | --- |
+| `census` | Inspect migration operations on disk and count potential creation batches without migrating. Runtime eligibility also depends on the current registry and cost. |
+| `combined`, `wagtail-allauth`, `oscar` | Migrate an empty database with stock Django and DjangoCord's forward acceleration. |
+| `wagtailcore-rollback`, `catalogue-rollback` | Roll back the last 12 migrations of the named app and restore all leaves with stock Django and each planner. Django can also roll back dependent migrations. |
+
+The benchmark compares schema, table row counts, ordered migration records and
+historical model labels against stock Django after every measured transition.
+Any mismatch stops the command with a nonzero exit code. Row counts cannot
+detect different values in the same number of rows. Verify application data
+and callback behavior separately.
+
+Render counts come from a separate instrumented pass. The timed rounds
+alternate execution order and measure only the migration calls. Rollback
+times include restoration. Database provisioning, preparing the starting
+history, inspecting results and dropping the database are outside the timer.
+
 ## Fresh test database
 
 One migration creates a parent and N children with foreign keys to that
