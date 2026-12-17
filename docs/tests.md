@@ -187,6 +187,16 @@ timings. Use separate history files for files and scopes. Keep the plugin
 off for a baseline with the same pytest options. Use the same test selection
 when comparing reports.
 
+With pytest 9, DjangoCord counts each parent test once and uses its elapsed
+time, which includes its subtests. Skipped subtests are recorded under the
+parent ID. A failed subtest
+prevents a successful report and a history update.
+
+With `--dist=each`, xdist still schedules the tests. DjangoCord verifies each
+worker's collection separately and keeps one copy of each executed ID per
+worker. Compare runs with the same repetition counts. An incomplete worker
+or a crash prevents the run from updating history.
+
 ## What the numbers include
 
 - Django's `elapsed_ns` covers suite execution and worker startup. The

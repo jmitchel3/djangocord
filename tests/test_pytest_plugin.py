@@ -108,6 +108,97 @@ class PytestIntegrationTests(unittest.TestCase):
         self.assertNotIn("INSERT INTO", report)
         return report
 
+    def test_subtests_count_the_parent_once(self):
+        import pytest
+
+        if not hasattr(pytest, "SubtestReport"):
+            self.skipTest("requires built-in pytest subtests")
+        (self.root / "test_sub.py").write_text(
+            """
+import pytest
+
+def test_pass(subtests):
+    for i in range(3):
+        with subtests.test(i=i):
+            assert i >= 0
+
+def test_skip(subtests):
+    with subtests.test():
+        pytest.skip("one case")
+
+def test_fail(subtests):
+    with subtests.test():
+        assert False
+""",
+            encoding="utf-8",
+        )
+        (self.root / "conftest.py").write_text(
+            """
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_logreport(report):
+    report.duration = 100 if isinstance(report, pytest.SubtestReport) else 1
+""",
+            encoding="utf-8",
+        )
+        history = self.root / "history.json"
+        reports = []
+        for args in ([], ["-n2", "--dist=loadfile"]):
+            with self.subTest(args=args):
+                raw = self.execute(*args, "test_sub.py::test_pass", "test_sub.py::test_skip")
+                reports.append(raw)
+                data = json.loads(raw)
+                self.assertTrue(data["successful"])
+                self.assertEqual(data["ran"], 2)
+                self.assertEqual(data["skipped"], ["test_sub.py::test_skip"])
+                saved = history.read_bytes()
+                group = json.loads(saved)["groups"]["test_sub.py"]
+                self.assertEqual((group["tests"], group["ns"]), (2, 6_000_000_000))
+                failed = self.execute(*args, "test_sub.py::test_fail", expected=1)
+                self.assertFalse(json.loads(failed)["successful"])
+                self.assertEqual(history.read_bytes(), saved)
+        self.assertIn("2 matching tests", compare(*reports))
+
+    def test_each_requires_one_execution_per_worker(self):
+        (self.root / "test_each.py").write_text("def test_ok(): pass\n", encoding="utf-8")
+        args = ("-n2", "--dist=each", "test_each.py")
+        first = self.execute(*args)
+        data = json.loads(first)
+        self.assertTrue(data["successful"])
+        self.assertEqual(data["tests"], ["test_each.py::test_ok"] * 2)
+        self.assertEqual(data["ran"], 2)
+        self.assertIn("2 matching tests", compare(first, self.execute(*args)))
+        history = self.root / "history.json"
+        saved = history.read_bytes()
+        self.assertEqual(json.loads(saved)["groups"]["test_each.py"]["tests"], 2)
+        (self.root / "conftest.py").write_text(
+            """
+import pytest
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item):
+    if item.config.workerinput["workerid"] == "gw1":
+        return True  # Suppress execution without failing the process.
+""",
+            encoding="utf-8",
+        )
+        missing = self.execute(*args)
+        self.assertFalse(json.loads(missing)["successful"])
+        with self.assertRaises(ValueError):
+            compare(first, missing)
+        self.assertEqual(history.read_bytes(), saved)
+
+        (self.root / "conftest.py").unlink()
+        (self.root / "test_each.py").write_text(
+            "import os\ndef test_crash(worker_id):\n"
+            "    if worker_id == 'gw1':\n        os._exit(3)\n",
+            encoding="utf-8",
+        )
+        crashed = self.execute(*args, "--max-worker-restart=0", expected=1)
+        self.assertFalse(json.loads(crashed)["successful"])
+        self.assertEqual(history.read_bytes(), saved)
+
     def test_serial_parallel_and_failures(self):
         serial = self.execute()
         parallel = self.execute("-n2", "--dist=loadfile")
