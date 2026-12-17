@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.5
+
+- Account for queued tests when deciding whether to reorder pytest-xdist
+  files and scopes. Timing-based scheduling supports xdist 3.8 and 3.9.
+  Other versions keep xdist's order and can still record timings.
+- Accelerate eligible mixed SQLite migrations during fresh test database
+  setup with `--cord-migrate`. On SQLite and PostgreSQL, estimate model
+  reload costs before starting a batch and skip isolated changes when a
+  full registry rebuild would outweigh the savings.
+- Allow related table creation batches after Django's built-in auth and
+  contenttypes migrations on SQLite and PostgreSQL.
+
 ## 0.0.4
 
 - Keep reverse data migration results identical to Django after a related

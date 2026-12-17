@@ -1,5 +1,6 @@
 """Fresh test database acceleration for independently renderable CreateModel runs."""
 
+import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -14,6 +15,25 @@ from ._planner import edges, field_edges
 from ._schema import plain_model, private_registry_allowed, standard_operation
 
 _current = ContextVar("djangocord_creates", default=None)
+
+_CONTRIB_MANAGERS = {
+    ("auth", "user"): ("django.contrib.auth.models", "UserManager"),
+    ("auth", "group"): ("django.contrib.auth.models", "GroupManager"),
+    ("auth", "permission"): ("django.contrib.auth.models", "PermissionManager"),
+    ("contenttypes", "contenttype"): ("django.contrib.contenttypes.models", "ContentTypeManager"),
+}
+
+
+def _known_managers(key, managers):
+    if not managers:
+        return True
+    if key not in _CONTRIB_MANAGERS or len(managers) != 1:
+        return False
+    # Only the historical managers shipped with these migrations. Don't load
+    # optional contrib apps or trust subclasses that could observe registration.
+    module, cls = _CONTRIB_MANAGERS[key]
+    name, manager = managers[0]
+    return name == "objects" and type(manager) is getattr(sys.modules.get(module), cls, None)
 
 
 @contextmanager
@@ -80,7 +100,7 @@ def _worthwhile(migration, state):
         return False
     existing = []
     for key, model in state.models.items():
-        if not plain_model(model) or model.managers:
+        if not plain_model(model) or not _known_managers(key, model.managers):
             return False
         existing.append((key, edges(model)))
     cost = create_cost(existing, creates)

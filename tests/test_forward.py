@@ -30,9 +30,20 @@ def creates(count, target="notes.Writer"):
     ]
 
 
-def forward_trial(factory, enabled, same_migration):
+def forward_trial(factory, enabled, same_migration, *, auth=False):
     events, observations, sql = [], [], []
-    with factory() as ex:
+    with (
+        override_settings(INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"])
+        if auth
+        else nullcontext(),
+        factory() as ex,
+    ):
+        count = 40 if auth else 12
+        parent = None
+        if auth:
+            ex.loader.build_graph()
+            (parent,) = ex.loader.graph.leaf_nodes("auth")
+            move(ex, ex.loader.graph.leaf_nodes())
 
         def capture(execute, stmt, params, many, ctx):
             if str(stmt).startswith(("CREATE", "ALTER", "DROP")):
@@ -40,6 +51,13 @@ def forward_trial(factory, enabled, same_migration):
             return execute(stmt, params, many, ctx)
 
         def read(apps, editor):
+            if auth:
+                user = apps.get_model("auth.User")
+                manager = user.objects.db_manager(editor.connection.alias)
+                assert manager.model is user
+                manager.create(username="test", email=manager.normalize_email("me@EXAMPLE.ORG"))
+                assert manager.get(username="test").email == "me@example.org"
+                assert hasattr(apps.get_model("auth.Group"), "user_set")
             book = apps.get_model("notes.Book1")
             writer = apps.get_model("notes.Writer")
             obj = writer.objects.using(editor.connection.alias).create()
@@ -57,17 +75,17 @@ def forward_trial(factory, enabled, same_migration):
         ex.progress_callback = lambda event, *args: events.append((event, *map(str, args)))
         base = [m.CreateModel("Writer", [pk()])]
         if same_migration:
-            add(ex, *LATEST, base + creates(12))
+            add(ex, *LATEST, base + creates(count), parent)
         else:
-            add(ex, *BASE, base)
-            add(ex, *LATEST, creates(12), BASE)
+            add(ex, *BASE, base, parent)
+            add(ex, *LATEST, creates(count), BASE)
         add(ex, "notes", "check", [m.RunPython(read, m.RunPython.noop)], LATEST)
         with (
             fast.accelerated(forward=True, profile=True) if enabled else nullcontext() as stats,
             ex.connection.execute_wrapper(capture),
         ):
             result = move(ex, [("notes", "check")])
-        assert observations == [(True, sorted(f"book{i}_set" for i in range(12)), 1)]
+        assert observations == [(True, sorted(f"book{i}_set" for i in range(count)), 1)]
         return (state_signature(result, True), database_shape(ex), observations, events, sql), stats
 
 
@@ -81,6 +99,34 @@ class ForwardTests(unittest.TestCase):
                 self.assertEqual(stats.forward_creates, 1)
                 self.assertEqual(stats.created_models, 12 + int(same))
                 self.assertEqual(stats.renders, 13 if same else 14)
+        stock, _ = forward_trial(factory, False, True, auth=True)
+        got, stats = forward_trial(factory, True, True, auth=True)
+        self.assertEqual(got, stock)
+        self.assertEqual(stats.forward_creates, 1)
+        self.assertEqual(stats.created_models, 41)
+
+    def test_unrecognized_existing_manager_disables_batch(self):
+        with override_settings(
+            INSTALLED_APPS=["django.contrib.contenttypes", "django.contrib.auth"]
+        ):
+            from django.contrib.auth.models import UserManager
+
+            for app, model, name, manager in (
+                ("auth", "User", "objects", f.Manager()),
+                ("auth", "User", "other", UserManager()),
+                ("notes", "Other", "objects", UserManager()),
+            ):
+                with self.subTest(model=model, name=name, manager=type(manager)), trial() as ex:
+                    add(
+                        ex,
+                        app,
+                        "base",
+                        [m.CreateModel(model, [pk()], managers=[(name, manager)])],
+                    )
+                    add(ex, *LATEST, [m.CreateModel("Writer", [pk()]), *creates(12)], (app, "base"))
+                    with fast.accelerated(forward=True) as stats:
+                        move(ex, [LATEST])
+                    self.assertEqual(stats.forward_creates, 0)
 
     def test_sqlite_parity(self):
         self.check_parity(trial)

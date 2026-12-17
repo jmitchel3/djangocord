@@ -1,5 +1,6 @@
 """Opt in with pytest -p djangocord.pytest. There is no global plugin registration."""
 
+import re
 from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
@@ -129,6 +130,18 @@ class _Session:
             or self.dist not in {"loadfile", "loadscope"}
             or not config.getoption("loadscopereorder", default=True)
         ):
+            return None
+        # Both the dispatch model and _assign_work_unit depend on xdist internals.
+        import xdist
+
+        version = getattr(xdist, "__version__", "unknown")
+        if not re.fullmatch(r"3\.[89]\.\d+", version):
+            terminal = config.pluginmanager.getplugin("terminalreporter")
+            if terminal:
+                terminal.write_line(
+                    f"DjangoCord is using the default order for pytest-xdist {version}. "
+                    "Timing-based scheduling supports xdist 3.8 and 3.9."
+                )
             return None
         from xdist.scheduler import LoadFileScheduling, LoadScopeScheduling
 

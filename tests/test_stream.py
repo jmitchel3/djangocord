@@ -1,4 +1,4 @@
-"""PostgreSQL forward replay with real SQL, outside callbacks and failure boundaries."""
+"""Forward replay with real SQL, outside callbacks and failure boundaries."""
 
 import importlib.util
 import os
@@ -11,7 +11,7 @@ from django.db import migrations as m
 from django.db import models as f
 from django.db.models.signals import class_prepared
 from test_compatibility import database_shape, postgres_trial, state_signature
-from test_migrations import add, fast, move, pk
+from test_migrations import add, fast, move, pk, trial
 
 from djangocord.migrate._schema import _observable_preparations
 from djangocord.migrate._stream import _ordinary
@@ -85,8 +85,8 @@ def initial(count=12):
     ]
 
 
-def execute(mode):
-    with postgres_trial() as ex:
+def execute(mode, database):
+    with database() as ex:
         calls, ddl, retained = [], [], []
         add(ex, *BASE, initial())
         move(ex, [BASE])
@@ -157,19 +157,24 @@ def execute(mode):
         return (database_shape(ex), state_signature(state, True), calls, ddl), stats
 
 
-@unittest.skipUnless(os.getenv("DFM_TEST_POSTGRES") == "1", "requires disposable PostgreSQL")
-class ForwardStreamTests(unittest.TestCase):
+def writer_columns(ex):
+    db = ex.connection
+    with db.cursor() as cursor:
+        return {col.name for col in db.introspection.get_table_description(cursor, "notes_writer")}
+
+
+class ForwardStreamChecks:
     def test_full_sql_state_and_callback_parity(self):
-        reference, _ = execute(None)
+        reference, _ = execute(None, self.database)
         for backend in ("rust", "python"):
             with self.subTest(backend=backend):
-                got, stats = execute(backend)
+                got, stats = execute(backend, self.database)
                 self.assertEqual(got, reference)
-                self.assertEqual(stats.forward_operations, 14)
-                self.assertEqual(stats.forward_joins, 3)
+                self.assertEqual(stats.forward_operations, 13)
+                self.assertEqual(stats.forward_joins, 2)
 
     def test_failure_never_retries_and_unwinds_scope(self):
-        with postgres_trial() as ex:
+        with self.database() as ex:
             add(ex, *BASE, initial())
             move(ex, [BASE])
             start = database_shape(ex)
@@ -210,7 +215,7 @@ class ForwardStreamTests(unittest.TestCase):
             class_prepared.connect(listener, weak=False)
 
         try:
-            with postgres_trial() as ex:
+            with self.database() as ex:
                 add(ex, *BASE, initial())
                 move(ex, [BASE])
                 add(
@@ -218,25 +223,35 @@ class ForwardStreamTests(unittest.TestCase):
                     *FINAL,
                     [
                         m.AddField("writer", "before", f.IntegerField(null=True)),
+                        m.AddField("writer", "another", f.IntegerField(null=True)),
                         m.RunPython(listen),
                         m.AddField("writer", "after", f.IntegerField(null=True)),
+                        m.AddField("writer", "last", f.IntegerField(null=True)),
                     ],
                     BASE,
                 )
                 rendered = []
                 with fast.accelerated(forward=True) as stats:
                     move(ex, [FINAL])
-                self.assertEqual(stats.forward_operations, 1)
+                self.assertEqual(stats.forward_operations, 2)
                 self.assertIn("Book11", rendered)
         finally:
             class_prepared.disconnect(listener)
 
     def test_unmodified_executor_for_custom_progress_and_fake_modes(self):
         for mode in ("callback", "fake", "fake_initial"):
-            with self.subTest(mode=mode), postgres_trial() as ex:
+            with self.subTest(mode=mode), self.database() as ex:
                 add(ex, *BASE, initial())
                 move(ex, [BASE])
-                add(ex, *FINAL, [m.AddField("writer", "new", f.IntegerField(null=True))], BASE)
+                add(
+                    ex,
+                    *FINAL,
+                    [
+                        m.AddField("writer", "new", f.IntegerField(null=True)),
+                        m.AddField("writer", "another", f.IntegerField(null=True)),
+                    ],
+                    BASE,
+                )
                 ex.loader.applied_migrations = ex.recorder.applied_migrations()
                 events = []
                 if mode == "callback":
@@ -249,13 +264,12 @@ class ForwardStreamTests(unittest.TestCase):
                     self.assertEqual(
                         events, ["render_start", "render_success", "apply_start", "apply_success"]
                     )
-                shape, applied = database_shape(ex)
-                self.assertIn(FINAL, applied)
-                self.assertEqual(any(row[1] == "new" for row in shape), mode != "fake")
+                self.assertIn(FINAL, ex.recorder.applied_migrations())
+                self.assertEqual("new" in writer_columns(ex), mode != "fake")
 
     def test_nonatomic_error_retains_only_committed_sql(self):
         def failed(mode):
-            with postgres_trial() as ex:
+            with self.database() as ex:
                 add(ex, *BASE, initial())
                 move(ex, [BASE])
                 migration = add(
@@ -286,8 +300,8 @@ class ForwardStreamTests(unittest.TestCase):
                 if stats:
                     self.assertEqual(stats.forward_operations, 1)
                 shape, applied = database_shape(ex)
-                self.assertIn("first", {row[1] for row in shape})
-                self.assertNotIn("second", {row[1] for row in shape})
+                self.assertIn("first", writer_columns(ex))
+                self.assertNotIn("second", writer_columns(ex))
                 self.assertNotIn(FINAL, applied)
                 self.assertEqual(len(attempts), 2)
                 return shape, applied, attempts
@@ -296,7 +310,7 @@ class ForwardStreamTests(unittest.TestCase):
 
     def test_fk_retarget_cycles_automatic_through_and_custom_observer(self):
         def trial(mode):
-            with postgres_trial() as ex:
+            with self.database() as ex:
                 add(ex, *BASE, initial())
                 move(ex, [BASE])
                 recorded = []
@@ -339,8 +353,106 @@ class ForwardStreamTests(unittest.TestCase):
                 with fast.accelerated(forward=True) if mode else nullcontext() as stats:
                     state = move(ex, [FINAL])
                 if stats:
-                    self.assertEqual(stats.forward_operations, 7)
+                    self.assertEqual(stats.forward_operations, 5)
                 state.clear_delayed_apps_cache()
                 return recorded, database_shape(ex), state_signature(state, True)
 
         self.assertEqual(trial(True), trial(False))
+
+    def test_skip_disconnected_edits_and_isolated_operations(self):
+        with self.database() as ex:
+            add(ex, *BASE, initial())
+            move(ex, [BASE])
+            add(
+                ex,
+                *FINAL,
+                [
+                    *[m.AddField("reader", f"n{i}", f.IntegerField(null=True)) for i in range(20)],
+                    m.AddField("writer", "first", f.IntegerField(null=True)),
+                    m.RunPython(m.RunPython.noop),
+                    m.AddField("writer", "second", f.IntegerField(null=True)),
+                ],
+                BASE,
+            )
+            with fast.accelerated(forward=True) as stats:
+                move(ex, [FINAL])
+            self.assertEqual(stats.forward_operations, 0)
+            self.assertEqual(stats.forward_joins, 0)
+
+    def test_dense_edits_across_migrations_share_one_rebuild(self):
+        with self.database() as ex:
+            add(ex, *BASE, initial())
+            move(ex, [BASE])
+            middle = ("notes", "fields")
+            add(ex, *middle, [m.AddField("writer", "first", f.IntegerField(null=True))], BASE)
+            add(ex, *FINAL, [m.AddField("writer", "second", f.IntegerField(null=True))], middle)
+            with fast.accelerated(forward=True) as stats:
+                state = move(ex, [FINAL])
+            self.assertEqual(stats.forward_operations, 2)
+            self.assertEqual(stats.forward_joins, 1)
+            self.assertEqual(set(ex.recorder.applied_migrations()), {BASE, middle, FINAL})
+            self.assertTrue({"first", "second"} <= writer_columns(ex))
+            self.assertTrue(hasattr(state.apps.get_model("notes.Writer"), "book11_set"))
+
+
+@unittest.skipUnless(os.getenv("DFM_TEST_POSTGRES") == "1", "requires disposable PostgreSQL")
+class ForwardStreamTests(ForwardStreamChecks, unittest.TestCase):
+    database = staticmethod(postgres_trial)
+
+
+class SQLiteForwardStreamTests(ForwardStreamChecks, unittest.TestCase):
+    database = staticmethod(trial)
+
+    def test_remake_referencing_table_and_run_callable_default_once_per_django_call(self):
+        def migrate(enabled):
+            with trial() as ex:
+                calls, sql = [], []
+
+                def default():
+                    calls.append("default")
+                    return 42
+
+                def capture(execute, statement, params, many, context):
+                    if str(statement).startswith(("ALTER", "CREATE", "DROP", "INSERT")):
+                        sql.append(str(statement))
+                    return execute(statement, params, many, context)
+
+                add(
+                    ex,
+                    *BASE,
+                    [
+                        *initial(),
+                        m.CreateModel(
+                            "Edition", [pk(), ("book", f.ForeignKey("notes.Book0", f.CASCADE))]
+                        ),
+                    ],
+                )
+                state = move(ex, [BASE])
+                state.apps.get_model("notes.Writer").objects.create(title="before")
+                add(
+                    ex,
+                    *FINAL,
+                    [
+                        m.AddField("writer", "first", f.IntegerField(null=True)),
+                        m.AddField("writer", "second", f.IntegerField(null=True)),
+                        m.AlterField("book0", "id", f.CharField(primary_key=True, max_length=12)),
+                        m.AddField("writer", "third", f.IntegerField(null=True)),
+                        m.AddField("writer", "fourth", f.IntegerField(null=True)),
+                        m.AddField("writer", "value", f.IntegerField(default=default)),
+                    ],
+                    BASE,
+                )
+                with (
+                    fast.accelerated(forward=True) if enabled else nullcontext() as stats,
+                    ex.connection.execute_wrapper(capture),
+                ):
+                    result = move(ex, [FINAL])
+                if stats:
+                    self.assertEqual(stats.forward_operations, 4)
+                    self.assertEqual(stats.forward_joins, 2)
+                self.assertTrue(calls)
+                self.assertTrue(any("new__notes_edition" in stmt for stmt in sql))
+                self.assertEqual(result.apps.get_model("notes.Writer").objects.get().value, 42)
+                return calls, sql, database_shape(ex)
+
+        self.assertEqual(migrate(True), migrate(False))

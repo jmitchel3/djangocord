@@ -119,7 +119,7 @@ planners together.
 
 Load the plugin explicitly. Start with the same worker count and grouping
 as your existing xdist job. History-based scheduling supports `loadfile` and
-`loadscope`.
+`loadscope` on pytest-xdist 3.8 and 3.9. Other versions keep xdist's order.
 
 ```sh
 python -m pip install 'djangocord[pytest]'
@@ -129,10 +129,35 @@ python -m pytest -p djangocord.pytest --cord-report=.djangocord/pytest.json
 
 ## Where it helps
 
-The [Linux CI benchmark](https://github.com/jmitchel3/djangocord/actions/runs/49630076861/job/152848668571)
-used the released x86-64 wheel with Django 5.2.20 on Ubuntu 24.04.
-These are medians for individual operations. The fixture example requires
-moving reusable rows to class setup.
+### Fresh databases with real migration histories
+
+Forward acceleration cut migration time for Wagtail and django-allauth
+by 34% on SQLite and 31% on PostgreSQL. The django-oscar history alone
+took 1–2% longer despite 74 fewer model renders.
+These [local benchmarks](https://github.com/jmitchel3/djangocord/blob/main/docs/benchmarks.md#real-migration-histories)
+use DjangoCord 0.0.5 and Django 5.2.20. Times are medians of three rounds
+and cover only the migration call.
+
+| Applications | Database | Django | DjangoCord | Model renders, Django → DjangoCord |
+| --- | --- | ---: | ---: | ---: |
+| Wagtail + django-allauth | PostgreSQL 17 | 3.789 s | 2.630 s | 7,618 → 4,719 |
+| django-oscar | PostgreSQL 17 | 5.391 s | 5.450 s | 10,757 → 10,683 |
+| All three | PostgreSQL 17 | 15.392 s | 12.068 s | 29,119 → 22,814 |
+| Wagtail + django-allauth | SQLite | 3.167 s | 2.084 s | 7,588 → 4,740 |
+| django-oscar | SQLite | 4.671 s | 4.761 s | 10,756 → 10,682 |
+| All three | SQLite | 12.073 s | 9.188 s | 29,152 → 22,869 |
+
+Schemas, table row counts, ordered migration records and model labels matched
+Django. Row counts alone cannot verify individual values. Both rollback
+examples used Django on both databases. Proxy models and multi-table
+inheritance can rule out rollback acceleration.
+
+### Synthetic best cases and a rollback control
+
+The [Linux CI benchmark for 0.0.3](https://github.com/jmitchel3/djangocord/actions/runs/49630076861/job/152848668571)
+used the released x86-64 wheel with Django 5.2.20 on Ubuntu 24.04. The
+generated migrations put all related tables in one eligible batch.
+The fixture example requires moving reusable rows to class setup.
 
 | Workload | Baseline | DjangoCord |
 | --- | ---: | ---: |

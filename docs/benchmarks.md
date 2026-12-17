@@ -54,6 +54,29 @@ DFM_TEST_POSTGRES=1 python benchmarks/compare.py --postgres --models 40 --rounds
 
 ## Real migration histories
 
+The [README results](../README.md#fresh-databases-with-real-migration-histories)
+come from the DjangoCord 0.0.5 wheel on an Apple Silicon Mac on December 17,
+2026. The runs used Python 3.12, Django 5.2.20, `PYTHONHASHSEED=0`, in-memory
+SQLite and PostgreSQL 17.12 in Docker. Each fresh history ran for three
+timed rounds per mode and a separate pass to count model renders.
+
+All six fresh database cases used the mixed migration path. The last two
+columns show `stats.forward_operations` and `stats.forward_joins`. None
+of these histories used the separate `CreateModel` batch optimization.
+
+| Applications | Database | Graph nodes | Accelerated operations | Full registry rebuilds |
+| --- | --- | ---: | ---: | ---: |
+| Wagtail + django-allauth | SQLite | 204 | 191 | 27 |
+| django-oscar | SQLite | 155 | 10 | 3 |
+| All three | SQLite | 338 | 196 | 29 |
+| Wagtail + django-allauth | PostgreSQL 17 | 204 | 194 | 27 |
+| django-oscar | PostgreSQL 17 | 155 | 10 | 3 |
+| All three | PostgreSQL 17 | 338 | 196 | 29 |
+
+Both rollback cases delegated to Django on SQLite and PostgreSQL.
+The planner reported `unsupported_model` for Wagtail and
+`unsupported_operation` for Oscar. Neither reduced model renders.
+
 Run the public migrations from Wagtail 8.1.1, django-allauth 65.23.1 and
 django-oscar 4.2.1 with Django 5.2.20. The benchmark includes its dependency
 pins. From the repository root, use `uv`, Python 3.12 and a Rust toolchain to
@@ -63,7 +86,7 @@ build this checkout. For both databases, first configure the
 `PGPASSWORD`. The reference environment used PostgreSQL 17.
 
 ```sh
-uv run --no-project --with . benchmarks/real_histories.py --database both --rounds 3
+PYTHONHASHSEED=0 uv run --no-project --with . benchmarks/real_histories.py --database both --rounds 3
 ```
 
 Omit `--database both` for in-memory SQLite alone. Use `--database postgres`

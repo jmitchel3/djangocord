@@ -97,7 +97,8 @@ class PytestIntegrationTests(unittest.TestCase):
         result = subprocess.run(
             cmd, cwd=self.root, env=env, text=True, capture_output=True, timeout=100
         )
-        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, expected, self.output)
         if finish_error:
             self.assertIn("late finish error", result.stderr)
             self.assertFalse(out.exists())
@@ -266,34 +267,65 @@ def pytest_sessionfinish(session):
                     self.execute(*args, expected=status, finish_error=True)
                     self.assertEqual(history.read_bytes(), saved)
 
-    def test_warm_xdist_schedules_the_long_group_first_and_respects_explicit_order(self):
-        files = [f"test_group{i}.py" for i in range(5)]
+    def run_groups(self, mode, costs, *args, size=1):
+        for log in self.root.glob("gw*.log"):
+            log.unlink()
+        # Different parameter counts can otherwise reuse same-second bytecode.
+        files = [f"test_group{i}_size{size}.py" for i in range(len(costs))]
         for i, file in enumerate(files):
             (self.root / file).write_text(
                 "from pathlib import Path\n"
+                "import pytest\n"
                 "class TestNew:\n"
-                "    def test_order(self, worker_id):\n"
+                f"    @pytest.mark.parametrize('case', range({size}))\n"
+                "    def test_order(self, worker_id, case):\n"
                 "        with Path(worker_id + '.log').open('a') as out:\n"
                 f"            print({i},file=out)\n",
                 encoding="utf-8",
             )
-        for mode, ordered in (("loadfile", True), ("loadscope", True), ("loadscope", False)):
-            with self.subTest(mode=mode, ordered=ordered):
-                for f in self.root.glob("gw*.log"):
-                    f.unlink()
-                keys = [name + ("::TestNew" if mode == "loadscope" else "") for name in files]
-                seed = History("pytest-" + mode).update(
-                    [(key, 1, 40 if i == 4 else 10) for i, key in enumerate(keys)]
-                )
-                history = self.root / "history.json"
-                history.write_text(seed, encoding="utf-8")
-                args = [] if ordered else ["--no-loadscope-reorder"]
-                report = json.loads(self.execute("-n2", "--dist=" + mode, *args, *files))
-                self.assertTrue(report["successful"])
-                self.assertEqual(report["ran"], 5)
-                workers = [w.read_text().splitlines() for w in self.root.glob("gw*.log")]
-                self.assertEqual(sorted(row for worker in workers for row in worker), list("01234"))
-                self.assertEqual("4" in [w[0] for w in workers], ordered)
-                groups = json.loads(history.read_text())["groups"]
-                self.assertEqual(set(groups), set(keys))
-                self.assertTrue(all(item["age"] == 0 for item in groups.values()))
+        keys = [name + ("::TestNew" if mode == "loadscope" else "") for name in files]
+        seed = History("pytest-" + mode).update(
+            [(key, size, cost) for key, cost in zip(keys, costs, strict=True)]
+        )
+        history = self.root / "history.json"
+        history.write_text(seed, encoding="utf-8")
+        report = json.loads(self.execute("-n2", "--dist=" + mode, *args, *files))
+        self.assertTrue(report["successful"])
+        self.assertEqual(report["ran"], len(files) * size)
+        self.assertEqual(
+            report["tests"],
+            [f"{file}::TestNew::test_order[{i}]" for file in files for i in range(size)],
+        )
+        groups = json.loads(history.read_text())["groups"]
+        self.assertEqual(set(groups), set(keys))
+        self.assertTrue(all(item["age"] == 0 for item in groups.values()))
+        # Worker names and which worker asks for a fifth unit first can vary.
+        return sorted(
+            [int(i) for i in log.read_text().splitlines()] for log in self.root.glob("gw*.log")
+        )
+
+    def test_warm_xdist_keeps_balanced_pairs_and_promotes_a_long_tail(self):
+        import xdist
+
+        if not xdist.__version__.startswith(("3.8.", "3.9.")):
+            self.skipTest("requires a supported xdist scheduler")
+        for mode in ("loadfile", "loadscope"):
+            with self.subTest(mode=mode):
+                balanced = self.run_groups(mode, [375, 200, 25, 200])
+                self.assertEqual(balanced, [[0, 2], [1, 3]])
+                unbalanced = self.run_groups(mode, [375, 200, 200, 25], size=2)
+                self.assertEqual(unbalanced, [[0, 0, 3, 3], [1, 1, 2, 2]])
+                costs = [10, 10, 10, 10, 40]
+                workers = self.run_groups(mode, costs)
+                self.assertEqual([w[:2] for w in workers], [[0, 2], [4, 1]])
+                explicit = self.run_groups(mode, costs, "--no-loadscope-reorder")
+                self.assertEqual([w[:2] for w in explicit], [[0, 2], [1, 3]])
+
+    def test_untested_xdist_version_keeps_native_order_with_one_notice(self):
+        (self.root / "conftest.py").write_text(
+            'import xdist\ndef pytest_configure(config):\n    xdist.__version__ = "3.10.0"\n',
+            encoding="utf-8",
+        )
+        workers = self.run_groups("loadscope", [10, 10, 10, 10, 40])
+        self.assertEqual([w[:2] for w in workers], [[0, 2], [1, 3]])
+        self.assertEqual(self.output.count("default order for pytest-xdist 3.10.0"), 1)

@@ -1,5 +1,5 @@
 //! Timing history is a scheduling hint. It never selects or removes tests.
-//! Estimate the finish time of a work-conserving queue before reordering it.
+//! Estimate the finish time under the runner's dispatch rules before reordering.
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -41,6 +41,52 @@ fn makespan(order: &[usize], durations: &[u64], workers: usize) -> u64 {
         last = last.max(finish);
     }
     last
+}
+
+#[derive(Clone, Copy, Default)]
+struct XdistWorker {
+    finish: u64,
+    // At refill time one or two tests remain. If two, when does the first end?
+    penultimate: Option<u64>,
+}
+
+impl XdistWorker {
+    /// xdist 3.8/3.9 requests one more group when at most two *tests*
+    /// remain, initially and after each test completion.
+    fn assign(&mut self, tests: usize, ns: u64) -> u64 {
+        let start = self.finish;
+        self.finish = start.saturating_add(ns);
+        if tests <= 1 {
+            // A singleton allows another refill on the next completion.
+            // On the first assignment this worker can prefetch immediately.
+            let refill = self.penultimate.unwrap_or(start);
+            self.penultimate = self.penultimate.map(|_| start);
+            return refill;
+        }
+        // History stores group totals. Assume equal test costs and jump
+        // straight to the last two tests, even for very large groups.
+        let remaining = |n: u128| (u128::from(ns) * n / tests as u128) as u64;
+        self.penultimate = Some(start.saturating_add(ns - remaining(1)));
+        start.saturating_add(ns - remaining(2))
+    }
+}
+
+fn xdist_makespan(order: &[usize], groups: &[Group], durations: &[u64], workers: usize) -> u64 {
+    let mut slots = vec![XdistWorker::default(); workers];
+    let mut requests = BinaryHeap::new();
+    for (position, &index) in order.iter().enumerate() {
+        // Give every worker its first group before any worker can prefetch.
+        // Simultaneous initial requests are served in the same worker order.
+        let worker = if position < workers {
+            position
+        } else {
+            let Reverse((_, worker)) = requests.pop().unwrap();
+            worker
+        };
+        let refill = slots[worker].assign(groups[index].1, durations[index]);
+        requests.push(Reverse((refill, worker)));
+    }
+    slots.iter().map(|slot| slot.finish).max().unwrap_or(0)
 }
 
 #[pymethods]
@@ -96,8 +142,24 @@ impl History {
         for band in candidate.chunk_by_mut(|&a, &b| groups[a].2 == groups[b].2) {
             band.sort_by_key(|&i| Reverse(durations[i]));
         }
-        let baseline = makespan(&original, &durations, workers);
-        let predicted = makespan(&candidate, &durations, workers);
+        let xdist = matches!(self.runner.as_str(), "pytest-loadfile" | "pytest-loadscope");
+        if xdist
+            && groups.len() <= 2 * workers
+            && groups.iter().all(|g| g.1 <= 2 && g.2 == groups[0].2)
+        {
+            // All work is assigned at startup. Start the longest groups
+            // together, giving the largest prefetch to the lightest worker.
+            candidate[..workers].sort_by_key(|&i| durations[i]);
+        }
+        let estimate = |order: &[usize]| {
+            if xdist {
+                xdist_makespan(order, &groups, &durations, workers)
+            } else {
+                makespan(order, &durations, workers)
+            }
+        };
+        let baseline = estimate(&original);
+        let predicted = estimate(&candidate);
         if baseline.saturating_sub(predicted) > baseline / 100 {
             (candidate, baseline, predicted, known)
         } else {
@@ -157,6 +219,42 @@ mod tests {
         assert_eq!(h.plan(jobs.clone(), 2), (vec![4, 0, 1, 2, 3], 6, 4, 5));
         jobs[4].2 = 1;
         assert_eq!(h.plan(jobs, 2), (vec![0, 1, 2, 3, 4], 6, 6, 5));
+    }
+
+    #[test]
+    fn xdist_prefetch_can_prevent_a_reorder_or_reduce_the_expected_gain() {
+        let (mut h, jobs) = timed(&[375, 200, 25, 200]);
+        assert_eq!(h.plan(jobs.clone(), 2), (vec![0, 1, 3, 2], 425, 400, 4));
+        h.runner = "pytest-loadfile".into();
+        // xdist pairs 0 + 2 and 1 + 3. Sorting would give one worker 575.
+        assert_eq!(h.plan(jobs, 2), (vec![0, 1, 2, 3], 400, 400, 4));
+
+        let (mut h, jobs) = timed(&[10, 10, 10, 10, 40]);
+        h.runner = "pytest-loadscope".into();
+        assert_eq!(h.plan(jobs, 2), (vec![4, 0, 1, 2, 3], 60, 50, 5));
+    }
+
+    #[test]
+    fn xdist_refills_by_pending_tests_across_group_boundaries() {
+        let (mut h, mut jobs) = timed(&[10, 19, 10, 1, 100]);
+        h.runner = "pytest-loadfile".into();
+        jobs[0].1 = 4;
+        jobs[1].1 = 2;
+        // Only the second worker prefetches at startup. It takes another
+        // group at t=19. At t=20 the first worker gets the 100-unit group.
+        assert_eq!(h.plan(jobs, 2), (vec![4, 0, 1, 2, 3], 140, 138, 5));
+    }
+
+    #[test]
+    fn xdist_pairs_short_groups_with_long_ones_when_all_work_is_prefetched() {
+        let (mut h, jobs) = timed(&[375, 200, 200, 25]);
+        h.runner = "pytest-loadscope".into();
+        assert_eq!(h.plan(jobs, 2), (vec![1, 0, 2, 3], 575, 400, 4));
+
+        // With only one group to prefetch, the longest group should run alone.
+        let (mut h, jobs) = timed(&[100, 20, 10]);
+        h.runner = "pytest-loadfile".into();
+        assert_eq!(h.plan(jobs, 2), (vec![1, 0, 2], 110, 100, 3));
     }
 
     #[test]
