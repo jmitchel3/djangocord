@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.0.4
+
+- Keep reverse data migration results identical to Django after a related
+  model is deleted. DjangoCord delegates those rollbacks to Django before
+  the first reversal and reports the `deleted_relation` fallback.
+- Publish pytest reports and timing history only after pytest returns its
+  final status. A late failure, exception or interruption leaves existing
+  history unchanged.
+- Count pytest 9 subtests once under their parent test. With `--dist=each`,
+  verify every xdist worker separately and keep one ID per execution.
+- Record the Django test IDs that actually ran, so `djangocord compare`
+  rejects a suite that a custom runner changed after discovery. Regenerate
+  comparison baselines made with such runners.
+- Release completed test instances during profiling and keep subtest
+  assertion failures intact in parallel runs.
+- Add a [real-history benchmark](docs/benchmarks.md#real-migration-histories)
+  for pinned Wagtail, django-allauth and django-oscar migrations on SQLite
+  and PostgreSQL.
+
 ## 0.0.3
 
 - Move the Rust planner and Django integration from django-fast-migrate into
