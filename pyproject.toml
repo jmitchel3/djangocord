@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "djangocord"
-version = "0.0.4"
+version = "0.0.5"
 description = "Rust-powered Django test analysis and migration planning"
 readme = "README.md"
 license = "BSD-3-Clause"
