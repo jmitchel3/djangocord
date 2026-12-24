@@ -57,6 +57,75 @@ fn elapsed(started: Instant) -> u64 {
     started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
 }
 
+/// Drop the whitespace and comments that query taggers put before a statement.
+fn statement(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        let rest = if let Some(comment) = sql.strip_prefix("--") {
+            comment.split_once('\n')
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            comment.split_once("*/")
+        } else {
+            return sql;
+        };
+        sql = rest.map_or("", |(_, rest)| rest);
+    }
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+fn keyword(sql: &str) -> &str {
+    &sql[..sql.find(|c| !is_word(c)).unwrap_or(sql.len())]
+}
+
+fn matches_any(word: &str, choices: &[&str]) -> bool {
+    choices.iter().any(|v| word.eq_ignore_ascii_case(v))
+}
+
+fn is_write(word: &str) -> bool {
+    matches_any(word, &["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"])
+}
+
+/// Whether a WITH statement writes, in a CTE body or in its main statement.
+/// Only these positions count: FOR UPDATE and replace() are not writes.
+fn cte_writes(mut sql: &str) -> bool {
+    let (mut depth, mut previous, mut body) = (0usize, "", false);
+    loop {
+        sql = statement(sql);
+        let Some(first) = sql.chars().next() else {
+            return false;
+        };
+        let word = keyword(sql);
+        let token = if !word.is_empty() {
+            if is_write(word) && (body || (depth == 0 && previous == ")")) {
+                return true;
+            }
+            if depth == 0 && matches_any(word, &["SELECT", "VALUES", "TABLE"]) {
+                return false;
+            }
+            word
+        } else if matches!(first, '\'' | '"' | '`') {
+            // A doubled quote reads as two adjacent literals.
+            let Some(end) = sql[1..].find(first) else {
+                return false;
+            };
+            &sql[..end + 2]
+        } else {
+            &sql[..first.len_utf8()]
+        };
+        body = token == "(" && depth == 0 && matches_any(previous, &["AS", "MATERIALIZED"]);
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        previous = token;
+        sql = &sql[token.len()..];
+    }
+}
+
 fn invalid(err: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
@@ -117,24 +186,22 @@ impl Recorder {
     }
 
     fn query(&mut self, sql: &str, alias: &str, many: bool) {
-        let verb = sql.split_ascii_whitespace().next().unwrap_or_default();
-        let writes = ["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"]
-            .iter()
-            .any(|v| verb.eq_ignore_ascii_case(v)) as u64;
+        // Tags can hold a request or trace ID, so they stay out of the fingerprint.
+        let sql = statement(sql);
+        let verb = keyword(sql);
+        let writes =
+            (is_write(verb) || (verb.eq_ignore_ascii_case("WITH") && cte_writes(sql))) as u64;
         self.batch.totals.queries += 1;
         self.batch.totals.writes += writes;
         if let Some(active) = self.active.as_mut() {
             // A non-string SQL composition has no comparable template.
-            active.shareable &= !verb.is_empty();
+            active.shareable &= !sql.is_empty();
             active.stats.queries += 1;
             active.stats.writes += writes;
             alias.hash(&mut active.fingerprint);
             many.hash(&mut active.fingerprint);
             // Savepoint identifiers contain per-connection monotonically increasing counters.
-            if ["SAVEPOINT", "RELEASE", "ROLLBACK"]
-                .iter()
-                .any(|v| verb.eq_ignore_ascii_case(v))
-            {
+            if matches_any(verb, &["SAVEPOINT", "RELEASE", "ROLLBACK"]) {
                 verb.hash(&mut active.fingerprint);
             } else {
                 sql.hash(&mut active.fingerprint);
@@ -446,6 +513,63 @@ mod tests {
         ] {
             assert!(!aggregate([batch]).classes[0].repeated);
         }
+    }
+
+    fn writes(sql: &str) -> u64 {
+        let mut recorder = Recorder::new();
+        recorder.query(sql, "default", false);
+        assert_eq!(recorder.batch.totals.queries, 1);
+        recorder.batch.totals.writes
+    }
+
+    #[test]
+    fn classifies_commented_and_cte_writes() {
+        for sql in [
+            "INSERT INTO t VALUES (%s)",
+            "/* tag */ INSERT INTO t VALUES (%s)",
+            "/* a */ /* b */\n-- c\n  update t SET a = %s",
+            "-- tag\nDELETE FROM t",
+            "INSERT/* tag */INTO t VALUES (%s)",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "/* tag */ with x(a, b) as (select ')', 'it''s') update t set a = 1",
+            "WITH x AS (SELECT 1), y AS NOT MATERIALIZED (DELETE FROM t RETURNING id) SELECT * FROM y",
+            "WITH RECURSIVE \"é)\" AS (/* c */ INSERT INTO t VALUES (1) RETURNING id) SELECT 1",
+        ] {
+            assert_eq!(writes(sql), 1, "{sql}");
+        }
+        for sql in [
+            "",
+            "-- INSERT INTO t",
+            "/* INSERT",
+            "/* INSERT */ SELECT 1",
+            "(SELECT 1) UNION (SELECT 2)",
+            "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE",
+            "WITH x AS (SELECT replace(a, 'b', 'c') FROM t) SELECT * FROM x",
+            "WITH x AS (SELECT 'AS (INSERT' FROM t) SELECT * FROM x",
+            "WITH \"update\" AS (SELECT 1) SELECT * FROM \"update\"",
+            "WITH x AS (SELECT 'unterminated",
+        ] {
+            assert_eq!(writes(sql), 0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn changing_tags_do_not_hide_repeated_setup() {
+        let mut recorder = Recorder::new();
+        for id in [1, 2] {
+            recorder
+                .begin("library.Example".to_string(), true, false)
+                .unwrap();
+            recorder.query(
+                &format!("/* trace private-{id} */ INSERT INTO t VALUES (%s)"),
+                "default",
+                false,
+            );
+            recorder.end(true).unwrap();
+        }
+        let r = aggregate([recorder.batch]);
+        assert!(r.classes[0].repeated);
+        assert!(!serde_json::to_string(&r).unwrap().contains("private"));
     }
 
     #[test]

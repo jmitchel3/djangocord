@@ -222,9 +222,10 @@ or a crash prevents the run from updating history.
   Compare like with like. Measure the whole command for CI decisions.
 - SQL totals include cursor calls observed on Django connections in the
   current thread. Other threads and external processes can escape observation.
-  The counter treats each `executemany` as one call. It counts statements
-  beginning with INSERT, UPDATE, DELETE, REPLACE or MERGE as writes.
-  SQL with leading comments or a CTE can escape this classification.
+  The counter treats each `executemany` as one call. It counts INSERT,
+  UPDATE, DELETE, REPLACE and MERGE statements as writes, including those
+  after leading comments or in a `WITH` statement. SQL passed as an object,
+  such as `psycopg.sql.Composed`, counts as a call but never as a write.
 - SQL time includes downstream database wrappers and driver time. Parallel
   work overlaps. Worker observations can sum to more than elapsed wall time.
 - Reports include test IDs, class and fixture names, outcomes and aggregate
