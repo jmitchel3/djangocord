@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Count writes after leading SQL comments and in `WITH` statements, so
+  `--cord-report` finds repeated setup in projects that tag their queries.
+
 ## 0.0.5
 
 - Account for queued tests when deciding whether to reorder pytest-xdist
